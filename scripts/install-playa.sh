@@ -7,9 +7,9 @@ FRONTEND_DIR="$ROOT_DIR/web/frontend"
 VENDOR_DIR="$FRONTEND_DIR/vendor/moq-playa"
 PLAYA_REPO="${MOQ_PLAYA_REPO:-https://github.com/openmoq/moq-playa.git}"
 PLAYA_REF="${MOQ_PLAYA_REF:-main}"
-# The vendor dir is a plain snapshot (no .git), so re-running this script
-# normally never picks up upstream fixes. Set FORCE=1 to re-clone/rebuild
-# even when a stale dist/ already exists.
+# Default ref is openmoq/moq-playa main. The vendor dir is a snapshot, so
+# this script reclones when that snapshot is not the tip of PLAYA_REF.
+# FORCE=1 reclones even when the SHA already matches.
 FORCE="${FORCE:-0}"
 
 # Upstream now nests packages under packages/*. Keep that layout intact
@@ -36,7 +36,17 @@ apply_local_playa_patches() {
   done
 }
 
-if [[ "$FORCE" == "1" || ! -d "$PLAYA_PKG_DIR/dist" ]]; then
+REMOTE_SHA="$(git ls-remote "$PLAYA_REPO" "refs/heads/${PLAYA_REF}" | awk '{print $1}')"
+LOCAL_SHA=""
+if [[ -f "$VENDOR_DIR/VENDOR_SHA" ]]; then
+  LOCAL_SHA="$(awk '{print $1}' "$VENDOR_DIR/VENDOR_SHA")"
+fi
+if [[ -z "$REMOTE_SHA" ]]; then
+  echo "Could not resolve $PLAYA_REPO $PLAYA_REF; keeping the vendored snapshot." >&2
+elif [[ "$FORCE" == "1" || ! -d "$PLAYA_PKG_DIR/dist" || "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+  if [[ -n "$LOCAL_SHA" && "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+    echo "Playa vendor $LOCAL_SHA is behind $PLAYA_REF $REMOTE_SHA"
+  fi
   echo "Cloning playa monorepo (ref=$PLAYA_REF) into $VENDOR_DIR"
   rm -rf "$VENDOR_DIR"
   mkdir -p "$(dirname "$VENDOR_DIR")"

@@ -22,9 +22,9 @@ services:
       - ../../.local-stack/recordings:/recordings
 
   moqx:
-    # Local only. Public :14433 stays ghcr.io/openmoq/moqx:71fab3a.
-    # 961023b is openmoq/moqx main @ 2026-12-06 (moxygen ac50c4d).
-    image: ghcr.io/openmoq/moqx:961023b
+    # local-stack.sh sets MOQX_IMAGE from openmoq/moqx main. The fallback
+    # is only for a raw compose command. Leftover public UDP :4433 is not this image.
+    image: ${MOQX_IMAGE:-ghcr.io/openmoq/moqx:961023b}
     container_name: moq-local-moqx
     restart: unless-stopped
     ports:

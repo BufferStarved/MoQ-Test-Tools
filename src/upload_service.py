@@ -71,6 +71,9 @@ from moq_publish import (
     MPEGTS_VIDEO_BSF,
     build_ffmpeg_input_args,
     build_ffmpeg_moq_cmd,
+    build_ffmpeg_moq_muxer_cmd,
+    find_ffmpeg_moq,
+    FFMPEG_MOQ_MISSING_HINT,
     build_moq_publisher_cmd,
     find_ffmpeg,
     ffmpeg_has_whip_muxer,
@@ -392,6 +395,9 @@ class UploadJob:
     publisher_session: str = ""
     # "ffmpeg" (default) or "obs" (OpenMOQ plugin + OBS SRT/RTMP outputs).
     encoder: str = "ffmpeg"
+    # MoQ only. "publisher" is fMP4 piped into moq5-fmp4-publish.
+    # "ffmpeg-moq" is OpenMOQ ffmpeg -f moq, and does not replace other protocols.
+    moq_output: str = "publisher"
     # Sibling jobs on the shared webcam tee (len(session.ports)). dest_count
     # >= 2 makes brokered MoQ re-encode instead of copying the 1s master.
     dest_count: int = 1
@@ -2686,33 +2692,48 @@ class UploadService:
             preflight=probe_startup(job.destination.protocol, job.destination.url),
         )
         target = job.destination.moq_target
-        publisher_bin, publisher_backend = find_moq_publisher(
-            job.destination.preset_id,
-            url=job.destination.url,
-            draft=target.draft if target is not None else None,
-        )
-        if not publisher_bin:
-            relay = (target.endpoint if target is not None else "") or job.destination.url
-            if publisher_backend == "moq5":
+        native_muxer = (getattr(job, "moq_output", "") or "publisher").strip().lower() == "ffmpeg-moq"
+        publisher_bin = ""
+        publisher_backend = "ffmpeg-moq" if native_muxer else ""
+        if not native_muxer:
+            publisher_bin, publisher_backend = find_moq_publisher(
+                job.destination.preset_id,
+                url=job.destination.url,
+                draft=target.draft if target is not None else None,
+            )
+            if not publisher_bin:
+                relay = (target.endpoint if target is not None else "") or job.destination.url
+                if publisher_backend == "moq5":
+                    return UploadResult(
+                        success=False,
+                        error=f"{MOQ5_MISSING_HINT} (relay={relay}, backend=moq5).",
+                    )
                 return UploadResult(
                     success=False,
-                    error=f"{MOQ5_MISSING_HINT} (relay={relay}, backend=moq5).",
+                    error=(
+                        "MoQ publisher not found. Install moq5 with ./scripts/install-moq5.sh "
+                        "or openmoq with ./scripts/install-openmoq-publisher.sh. "
+                        f"(relay={relay}, backend={publisher_backend})."
+                    ),
                 )
-            return UploadResult(
-                success=False,
-                error=(
-                    "MoQ publisher not found. Install moq5 with ./scripts/install-moq5.sh "
-                    "or openmoq with ./scripts/install-openmoq-publisher.sh. "
-                    f"(relay={relay}, backend={publisher_backend})."
-                ),
-            )
         if target is None:
             return UploadResult(success=False, error="MOQ destination is missing publish settings.")
+        if native_muxer and not find_ffmpeg_moq():
+            return UploadResult(
+                success=False,
+                error=f"{FFMPEG_MOQ_MISSING_HINT} (relay={target.endpoint}).",
+            )
 
         temp_dir = tempfile.mkdtemp(prefix="moq-bench-")
         progress_path = os.path.join(temp_dir, "ffmpeg-progress.txt")
         qlog_dir = ""
         if publisher_backend == "moq5":
+            qlog_dir = os.path.join(temp_dir, "qlog")
+            os.makedirs(qlog_dir, exist_ok=True)
+        elif native_muxer:
+            # No publisher qlog. An empty dir still selects the qlog RTT
+            # branch so a TCP admin probe cannot fill net_rtt_ms. The relay
+            # QUIC RTT histogram is the fallback once it has a new sample.
             qlog_dir = os.path.join(temp_dir, "qlog")
             os.makedirs(qlog_dir, exist_ok=True)
 
@@ -2726,23 +2747,39 @@ class UploadService:
                 protocol="moq",
                 job_id=job.job_id,
             )
-        ffmpeg_cmd = build_ffmpeg_moq_cmd(
-            job.media_path,
-            progress_path=progress_path,
-            encode_ladder=job.encode_ladder,
-            target_latency_ms=job.target_latency_ms,
-            duration_sec=job.duration_sec,
-            vmaf_reference_path=job.vmaf_reference_capture_path,
-            dest_count=int(getattr(job, "dest_count", 1) or 1),
-        )
-        publisher_cmd = build_moq_publisher_cmd(
-            publisher_bin,
-            publisher_backend,
-            target,
-            duration_sec=job.duration_sec,
-            qlog_dir=qlog_dir,
-            paced=should_pace_moq_publisher(job.media_path),
-        )
+        dest_count = int(getattr(job, "dest_count", 1) or 1)
+        if native_muxer:
+            ffmpeg_cmd = build_ffmpeg_moq_muxer_cmd(
+                job.media_path,
+                ffmpeg_bin=find_ffmpeg_moq() or "ffmpeg",
+                target=target,
+                progress_path=progress_path,
+                capture_path=encoder_capture_path(temp_dir, "moq"),
+                encode_ladder=job.encode_ladder,
+                target_latency_ms=job.target_latency_ms,
+                duration_sec=job.duration_sec,
+                vmaf_reference_path=job.vmaf_reference_capture_path,
+                dest_count=dest_count,
+            )
+            publisher_cmd = []
+        else:
+            ffmpeg_cmd = build_ffmpeg_moq_cmd(
+                job.media_path,
+                progress_path=progress_path,
+                encode_ladder=job.encode_ladder,
+                target_latency_ms=job.target_latency_ms,
+                duration_sec=job.duration_sec,
+                vmaf_reference_path=job.vmaf_reference_capture_path,
+                dest_count=dest_count,
+            )
+            publisher_cmd = build_moq_publisher_cmd(
+                publisher_bin,
+                publisher_backend,
+                target,
+                duration_sec=job.duration_sec,
+                qlog_dir=qlog_dir,
+                paced=should_pace_moq_publisher(job.media_path),
+            )
         logger.info(
             "MoQ publish via %s (%s) → %s namespace=%s forward=%s",
             publisher_backend,
@@ -2778,41 +2815,43 @@ class UploadService:
             # pays container startup before WebTransport CONNECT. Starting
             # ffmpeg first (bench-733f1d7c) let encode finish 240 CMAF
             # fragments while the relay never saw PUBLISH_NAMESPACE.
-            try:
-                publisher_env = os.environ.copy()
-                if qlog_dir:
-                    publisher_env["MOQ_QLOG_DIR"] = qlog_dir
-                publisher_proc = subprocess.Popen(
-                    publisher_cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=publisher_env,
-                )
-            except OSError as exc:
-                return UploadResult(
-                    success=False,
-                    error=classify_spawn_oserror(
-                        exc,
-                        role="moq5" if publisher_backend == "moq5" else "publisher",
-                        binary=publisher_bin,
-                        relay_url=target.endpoint,
-                    ),
-                )
-            if publisher_proc.stdout is not None:
-                stdout_drain_thread = threading.Thread(
-                    target=self._drain_stream_to_file,
-                    args=(publisher_proc.stdout, publisher_stdout_path),
-                    daemon=True,
-                )
-                stdout_drain_thread.start()
-            if publisher_proc.stderr is not None:
-                drain_thread = threading.Thread(
-                    target=self._drain_stream_to_file,
-                    args=(publisher_proc.stderr, publisher_log_path),
-                    daemon=True,
-                )
-                drain_thread.start()
+            # The native -f moq muxer is one process and has no publisher.
+            if not native_muxer:
+                try:
+                    publisher_env = os.environ.copy()
+                    if qlog_dir:
+                        publisher_env["MOQ_QLOG_DIR"] = qlog_dir
+                    publisher_proc = subprocess.Popen(
+                        publisher_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=publisher_env,
+                    )
+                except OSError as exc:
+                    return UploadResult(
+                        success=False,
+                        error=classify_spawn_oserror(
+                            exc,
+                            role="moq5" if publisher_backend == "moq5" else "publisher",
+                            binary=publisher_bin,
+                            relay_url=target.endpoint,
+                        ),
+                    )
+                if publisher_proc.stdout is not None:
+                    stdout_drain_thread = threading.Thread(
+                        target=self._drain_stream_to_file,
+                        args=(publisher_proc.stdout, publisher_stdout_path),
+                        daemon=True,
+                    )
+                    stdout_drain_thread.start()
+                if publisher_proc.stderr is not None:
+                    drain_thread = threading.Thread(
+                        target=self._drain_stream_to_file,
+                        args=(publisher_proc.stderr, publisher_log_path),
+                        daemon=True,
+                    )
+                    drain_thread.start()
             # Publisher Popen must own stdin BEFORE ffmpeg writes. Draft-18
             # delays CONNECT/catalog attach until moov (C-side
             # ensure_sender_attached) — that must not delay this process.
@@ -2824,9 +2863,12 @@ class UploadService:
             # Waiting on an empty stdin (job 265e8f25) SIGKILL'd the publisher
             # at code -9 while it was still sitting on "waiting for ftyp+moov".
             try:
+                # Publisher path must keep stdout=PIPE so fMP4 reaches moq5.
+                # The native muxer writes the relay itself and has no pipe.
+                ffmpeg_stdout = subprocess.DEVNULL if native_muxer else subprocess.PIPE
                 ffmpeg_proc = subprocess.Popen(
                     ffmpeg_cmd,
-                    stdout=subprocess.PIPE,
+                    stdout=ffmpeg_stdout,
                     stderr=subprocess.PIPE,
                 )
             except OSError as exc:
@@ -2840,7 +2882,12 @@ class UploadService:
                         media_path=job.media_path,
                     ),
                 )
-            if ffmpeg_proc.stdout is not None and publisher_proc.stdin is not None:
+            if (
+                not native_muxer
+                and ffmpeg_proc.stdout is not None
+                and publisher_proc is not None
+                and publisher_proc.stdin is not None
+            ):
                 try:
                     tee_proc = start_moq_capture_tee(
                         ffmpeg_proc.stdout,
@@ -2932,12 +2979,13 @@ class UploadService:
 
         # ffmpeg is already feeding ftyp. Wait here so CONNECT is classified
         # from the full log before we spend the encode with no session.
-        wait_for_publisher_webtransport(
-            _publisher_log_text,
-            lambda: publisher_proc is not None
-            and publisher_proc.poll() is None
-            and not job.is_cancelled(),
-        )
+        if not native_muxer:
+            wait_for_publisher_webtransport(
+                _publisher_log_text,
+                lambda: publisher_proc is not None
+                and publisher_proc.poll() is None
+                and not job.is_cancelled(),
+            )
 
         try:
             while time.time() - start_time < job.duration_sec:
@@ -2971,7 +3019,7 @@ class UploadService:
                             self._tail_file(publisher_log_path)
                             or self._tail_file(publisher_stdout_path)
                         )
-                        pub_code = publisher_proc.poll()
+                        pub_code = publisher_proc.poll() if publisher_proc is not None else None
                         if pub_log or pub_code is not None:
                             return UploadResult(
                                 success=False,
@@ -2983,7 +3031,7 @@ class UploadService:
                                 ),
                             )
                     return outcome
-                if publisher_proc.poll() is not None:
+                if publisher_proc is not None and publisher_proc.poll() is not None:
                     if drain_thread is not None:
                         drain_thread.join(timeout=2)
                     if stdout_drain_thread is not None:

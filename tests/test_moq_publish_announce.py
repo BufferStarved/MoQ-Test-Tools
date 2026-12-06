@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from moq_publish import (  # noqa: E402
     MoqPublishTarget,
+    build_ffmpeg_moq_muxer_cmd,
     build_moq5_publisher_cmd,
     build_openmoq_publisher_cmd,
     publisher_exit_error,
@@ -224,6 +225,30 @@ class PublisherAnnounceContractTests(unittest.TestCase):
         self.assertIn('protocol === "srt" || protocol === "rtmp"', text)
         self.assertIn('if (protocol === "moq")', text)
         self.assertNotIn('protocol !== "moq" && protocol !== "webrtc"', text)
+
+    def test_native_moq_muxer_is_draft18_cmaf_and_not_the_pipe(self) -> None:
+        cmd = build_ffmpeg_moq_muxer_cmd(
+            "dummy.mp4",
+            ffmpeg_bin="/opt/ffmpeg-moq",
+            target=            MoqPublishTarget(
+                endpoint="https://127.0.0.1:14433/moq-relay",
+                namespace="bench-abc",
+                draft=18,
+                insecure_tls=True,
+            ),
+            progress_path="/tmp/progress.txt",
+            capture_path="/tmp/moq-encode.mp4",
+        )
+        self.assertEqual(cmd[0], "/opt/ffmpeg-moq")
+        moq_fmt = cmd.index("-moq_namespace")
+        self.assertEqual(cmd[moq_fmt - 1], "moq")
+        self.assertNotIn("pipe:1", cmd)
+        self.assertEqual(cmd[cmd.index("-moq_draft") + 1], "18")
+        self.assertEqual(cmd[cmd.index("-moq_packaging") + 1], "cmaf")
+        self.assertEqual(cmd[cmd.index("-moq_namespace") + 1], "bench-abc")
+        self.assertIn("-moq_insecure", cmd)
+        self.assertEqual(cmd[-1], "https://127.0.0.1:14433/moq-relay")
+        self.assertIn("/tmp/moq-encode.mp4", cmd)
 
 
 if __name__ == "__main__":

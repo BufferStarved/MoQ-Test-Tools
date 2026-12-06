@@ -14,7 +14,9 @@ if [[ -z "$RELAY_IP" ]]; then
 fi
 
 DOMAIN="${RELAY_IP//./-}.sslip.io"
-IMAGE="${MOQX_CANARY_IMAGE:-ghcr.io/openmoq/moqx:71fab3a}"
+# shellcheck disable=SC1091
+source "$REPO_ROOT/scripts/openmoq-ref.sh"
+IMAGE="${MOQX_CANARY_IMAGE:-$(openmoq_moqx_image)}"
 CANARY_PORT="${MOQX_CANARY_PORT:-14433}"
 CANARY_PICO_PORT="${MOQX_CANARY_PICO_PORT:-14434}"
 CANARY_ADMIN_PORT="${MOQX_CANARY_ADMIN_PORT:-18000}"

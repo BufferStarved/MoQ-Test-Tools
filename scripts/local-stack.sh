@@ -90,6 +90,16 @@ compose() {
   docker compose -f "$COMPOSE_FILE" "$@"
 }
 
+resolve_moqx_image() {
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/scripts/openmoq-ref.sh"
+  if [[ -z "${MOQX_IMAGE:-}" ]]; then
+    MOQX_IMAGE="$(openmoq_moqx_image)"
+    export MOQX_IMAGE
+  fi
+  echo "moqx image from openmoq/moqx main: $MOQX_IMAGE"
+}
+
 openssl_bin() {
   if openssl req -help 2>&1 | grep -q -- '-addext'; then
     command -v openssl
@@ -186,6 +196,8 @@ case "$ACTION" in
   start)
     ensure_runtime
     ensure_cert
+    resolve_moqx_image
+    docker pull "$MOQX_IMAGE"
     compose up -d
     # moqx reads the cert at process start. A rewritten pin does not
     # apply until that process is restarted.

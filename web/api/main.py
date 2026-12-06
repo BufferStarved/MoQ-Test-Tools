@@ -139,6 +139,9 @@ class CreateUploadRequest(BaseModel):
     # "browser" = in-page WebCodecs + WebTransport (no terminal agent).
     publisher_host: str = "cloud"
     encoder: str = "ffmpeg"
+    # MoQ legs only. "publisher" keeps fMP4 + moq5-fmp4-publish.
+    # "ffmpeg-moq" uses OpenMOQ ffmpeg -f moq and leaves other protocols alone.
+    moq_output: str = "publisher"
     # Per-browser helper binding. Required on prod so jobs use that
     # visitor's laptop camera, never a shared operator helper.
     publisher_session: str = ""
@@ -728,6 +731,12 @@ def presets(protocol: Optional[str] = None):
 @app.post("/api/uploads")
 def create_upload(request: CreateUploadRequest):
     media_path = request.media_path.strip()
+    moq_output = (request.moq_output or "publisher").strip().lower()
+    if moq_output not in {"publisher", "ffmpeg-moq"}:
+        raise HTTPException(
+            status_code=400,
+            detail="moq_output must be 'publisher' or 'ffmpeg-moq'",
+        )
     encoder = (request.encoder or "ffmpeg").strip().lower()
     if encoder not in {"ffmpeg", "obs"}:
         raise HTTPException(status_code=400, detail="encoder must be 'ffmpeg' or 'obs'")
@@ -968,6 +977,7 @@ def create_upload(request: CreateUploadRequest):
         stream_label=request.stream_label,
         publisher_host=publisher_host,
         encoder=encoder,
+        moq_output=moq_output,
         publisher_session=publisher_session,
     )
     record = job_manager.create_job(job, preset_id=request.preset_id or destination.preset_id)

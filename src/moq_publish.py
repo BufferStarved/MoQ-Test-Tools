@@ -115,6 +115,29 @@ def _ffmpeg_has_srt_output(ffmpeg_bin: str) -> bool:
     return any(tok == "srt" for tok in out_section.replace("\n", " ").split())
 
 
+def find_ffmpeg_moq() -> Optional[str]:
+    """OpenMOQ ffmpeg with the native ``moq`` muxer, never the system ffmpeg.
+
+    The muxer build does not replace SRT/RTMP/WHIP encodes. ``FFMPEG_MOQ``
+    wins, then ``tools/ffmpeg-moq/bin/ffmpeg`` from ``scripts/install-ffmpeg-moq.sh``.
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    candidates = [
+        os.environ.get("FFMPEG_MOQ", "").strip(),
+        os.path.join(root, "tools", "ffmpeg-moq", "bin", "ffmpeg"),
+        shutil.which("ffmpeg-moq") or "",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+FFMPEG_MOQ_MISSING_HINT = (
+    "OpenMOQ ffmpeg (-f moq) not found. Run ./scripts/install-ffmpeg-moq.sh"
+)
+
+
 def find_ffmpeg() -> str:
     """Prefer an ffmpeg that can speak SRT (Homebrew ffmpeg-full), not PATH ffmpeg.
 
@@ -1126,34 +1149,18 @@ def publisher_write_block_error(log_text: str) -> Optional[str]:
     )
 
 
-def build_ffmpeg_moq_cmd(
+def _moq_encode_stream_args(
     media_path: str,
     *,
-    progress_path: str,
-    encode_ladder: str = DEFAULT_ENCODE_LADDER_ID,
-    target_latency_ms: int = DEFAULT_TARGET_LATENCY_MS,
-    duration_sec: Optional[int] = None,
-    vmaf_reference_path: str = "",
-    dest_count: int = 1,
-) -> List[str]:
-    # MoQ must NOT use the shared latency-sized GOP: openmoq ships one CMAF
-    # fragment (= one GOP via frag_keyframe) per MoQ group/object, and the
-    # player joins on NextGroupStart with no rate catch-up — so GOP duration
-    # is paid twice (fragment accumulation + join offset) and persists all
-    # session. See moq_gop_frames_for_latency for the sizing rationale.
-    #
-    # dest_count == 1 brokered UDP: copy the 1s master (no extra x264).
-    # dest_count >= 2: re-encode at moq_gop (~0.25s) ultrafast / 540p so
-    # three QUIC publishes do not each copy a ~670KB IDR. Do not drop the
-    # broker master GOP to 0.5s (24fps / 0.8×, CSV 2026-08-20).
+    encode_ladder: str,
+    target_latency_ms: int,
+    dest_count: int,
+) -> tuple:
+    """Video and audio ffmpeg args shared by the pipe publisher and -f moq."""
     if is_shared_encode_udp(media_path):
-        # Cloud comparison hub — already one encode, copy.
         video_args = ["-c:v", "copy"]
         audio_args = list(BROWSER_COMPAT_AUDIO_ARGS)
     elif is_brokered_webcam_udp(media_path) and not should_reencode_brokered_moq(dest_count):
-        # Video copy. Audio must be re-encoded: empty_moov writes the
-        # header before the first ADTS packet, so -c:a copy leaves no
-        # AudioSpecificConfig and moq5 fails "CMAF track 1" (job 7037dc27).
         video_args = ["-c:v", "copy"]
         audio_args = list(BROWSER_COMPAT_AUDIO_ARGS)
     elif is_brokered_webcam_udp(media_path):
@@ -1171,9 +1178,6 @@ def build_ffmpeg_moq_cmd(
             "asetpts=PTS-STARTPTS",
         ]
     elif is_device_webcam_source(media_path):
-        # Solo webcam (broker skipped): one encode at the MoQ GOP (~0.25s).
-        # Mixed siblings keep the 1s master; MoQ children re-encode when
-        # dest_count >= 2 (see should_reencode_brokered_moq).
         video_args = build_video_encode_args(
             encode_ladder,
             target_latency_ms,
@@ -1198,6 +1202,38 @@ def build_ffmpeg_moq_cmd(
             wallclock_pts=wallclock_pts,
         )
         audio_args = list(BROWSER_COMPAT_AUDIO_ARGS)
+    return video_args, audio_args
+
+
+def build_ffmpeg_moq_cmd(
+    media_path: str,
+    *,
+    progress_path: str,
+    encode_ladder: str = DEFAULT_ENCODE_LADDER_ID,
+    target_latency_ms: int = DEFAULT_TARGET_LATENCY_MS,
+    duration_sec: Optional[int] = None,
+    vmaf_reference_path: str = "",
+    dest_count: int = 1,
+) -> List[str]:
+    # MoQ must NOT use the shared latency-sized GOP: openmoq ships one CMAF
+    # fragment (= one GOP via frag_keyframe) per MoQ group/object, and the
+    # player joins on NextGroupStart with no rate catch-up — so GOP duration
+    # is paid twice (fragment accumulation + join offset) and persists all
+    # session. See moq_gop_frames_for_latency for the sizing rationale.
+    #
+    # dest_count == 1 brokered UDP: copy the 1s master (no extra x264).
+    # dest_count >= 2: re-encode at moq_gop (~0.25s) ultrafast / 540p so
+    # three QUIC publishes do not each copy a ~670KB IDR. Do not drop the
+    # broker master GOP to 0.5s (24fps / 0.8×, CSV 2026-08-20).
+    # Video copy on a brokered webcam still re-encodes audio: empty_moov
+    # writes the header before the first ADTS packet, so -c:a copy leaves
+    # no AudioSpecificConfig and moq5 fails "CMAF track 1" (job 7037dc27).
+    video_args, audio_args = _moq_encode_stream_args(
+        media_path,
+        encode_ladder=encode_ladder,
+        target_latency_ms=target_latency_ms,
+        dest_count=dest_count,
+    )
     return [
         find_ffmpeg(),
         "-y",
@@ -1228,6 +1264,90 @@ def build_ffmpeg_moq_cmd(
         # Optional second output: stream-copy of the exact consumed input,
         # used as the VMAF reference for live sources (no file to score
         # against). -c:v copy applies to this output only.
+        *(
+            ["-map", "0:v:0", "-c:v", "copy", "-f", "mpegts", vmaf_reference_path]
+            if vmaf_reference_path
+            else []
+        ),
+    ]
+
+
+def build_ffmpeg_moq_muxer_cmd(
+    media_path: str,
+    *,
+    ffmpeg_bin: str,
+    target: MoqPublishTarget,
+    progress_path: str,
+    capture_path: str = "",
+    encode_ladder: str = DEFAULT_ENCODE_LADDER_ID,
+    target_latency_ms: int = DEFAULT_TARGET_LATENCY_MS,
+    duration_sec: Optional[int] = None,
+    vmaf_reference_path: str = "",
+    dest_count: int = 1,
+) -> List[str]:
+    """Publish with OpenMOQ ffmpeg ``-f moq`` instead of the fMP4 pipe.
+
+    The encode is the same ladder as the moq5 publisher path. A fragmented
+    MP4 of that encode is the first output so encoder VMAF and CMAF health
+    still have a file. The muxer publishes a copy of those packets. Draft is
+    explicit: ``auto`` offers draft-22 first, and these relays speak 18.
+    """
+    video_args, audio_args = _moq_encode_stream_args(
+        media_path,
+        encode_ladder=encode_ladder,
+        target_latency_ms=target_latency_ms,
+        dest_count=dest_count,
+    )
+    insecure = moq_insecure_tls_for_endpoint(target.endpoint, target.insecure_tls)
+    moq_out = [
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "-f",
+        "moq",
+        "-moq_namespace",
+        target.namespace,
+        "-moq_draft",
+        str(target.draft or DEFAULT_MOQ_DRAFT),
+        "-moq_packaging",
+        "cmaf",
+    ]
+    if insecure:
+        moq_out.extend(["-moq_insecure", "1"])
+    moq_out.append(target.endpoint)
+    capture_out: List[str] = []
+    if capture_path:
+        capture_out = [
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof+separate_moof",
+            "-f",
+            "mp4",
+            capture_path,
+        ]
+    return [
+        ffmpeg_bin,
+        "-y",
+        *build_ffmpeg_input_args(media_path, duration_sec=duration_sec),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-map_metadata",
+        "-1",
+        "-sn",
+        "-dn",
+        *video_args,
+        *audio_args,
+        "-progress",
+        progress_path,
+        "-nostats",
+        *capture_out,
+        *moq_out,
         *(
             ["-map", "0:v:0", "-c:v", "copy", "-f", "mpegts", vmaf_reference_path]
             if vmaf_reference_path

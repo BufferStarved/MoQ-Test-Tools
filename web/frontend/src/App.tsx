@@ -440,6 +440,7 @@ function App() {
   const [encoder, setEncoder] = useState<EncoderId>(
     operatorPlan.encoder ?? (operatorPlan.source === "browser_moq" ? "browser" : "ffmpeg"),
   );
+  const [moqOutput, setMoqOutput] = useState<"publisher" | "ffmpeg-moq">("publisher");
   const [activePresetId, setActivePresetId] = useState<BenchmarkPresetId | null>(() =>
     operatorBenchmarkPreset(operatorPlan.operator) ??
     (operatorPlan.source || operatorPlan.encoder || operatorPlan.outputs.length > 0
@@ -1408,6 +1409,7 @@ function App() {
     endpoint_url?: string;
     publisher_host?: "cloud" | "local" | "browser";
     encoder?: "ffmpeg" | "obs";
+    moq_output?: "publisher" | "ffmpeg-moq";
     publisher_session?: string;
   } {
     const presetId = resolvePresetId(endpoint);
@@ -1445,6 +1447,7 @@ function App() {
             ? publisherHost
             : "cloud",
       encoder: encoder === "obs" ? "obs" : "ffmpeg",
+      ...(endpoint.protocol === "moq" ? { moq_output: moqOutput } : {}),
       ...(publisherSession ? { publisher_session: publisherSession } : {}),
       ...(isCustomIngestEndpoint(endpoint.ingestEndpointId)
         ? {
@@ -2578,6 +2581,44 @@ function App() {
                         Server ffmpeg encodes this file. ffmpeg (helper), OBS, and Browser are
                         last-mile options under Webcam — ffmpeg stays the default there.
                       </p>
+                    ) : null}
+                    {hasMoqOutput ? (
+                      <div
+                        className="source-mode-options encode-encoder-options"
+                        role="radiogroup"
+                        aria-label="MoQ output"
+                      >
+                        <label className={`source-mode-card${moqOutput === "publisher" ? " selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name="moq-output"
+                            checked={moqOutput === "publisher"}
+                            disabled={bootstrapping || !apiOnline || loading}
+                            onChange={() => setMoqOutput("publisher")}
+                          />
+                          <span className="source-mode-card-body">
+                            <strong>MoQ via moq5 publisher</strong>
+                            <span className="source-mode-card-hint">
+                              Default. ffmpeg writes fMP4; moq5-fmp4-publish sends it. qlog RTT stays on this path.
+                            </span>
+                          </span>
+                        </label>
+                        <label className={`source-mode-card${moqOutput === "ffmpeg-moq" ? " selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name="moq-output"
+                            checked={moqOutput === "ffmpeg-moq"}
+                            disabled={bootstrapping || !apiOnline || loading}
+                            onChange={() => setMoqOutput("ffmpeg-moq")}
+                          />
+                          <span className="source-mode-card-body">
+                            <strong>MoQ via ffmpeg -f moq</strong>
+                            <span className="source-mode-card-hint">
+                              OpenMOQ muxer, draft-18 CMAF. SRT, RTMP, and WebRTC stay on the normal ffmpeg. Relay RTT replaces publisher qlog.
+                            </span>
+                          </span>
+                        </label>
+                      </div>
                     ) : null}
                     <div className="encode-profile-grid">
                       <label>

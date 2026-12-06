@@ -186,6 +186,8 @@ export function createUpload(payload: {
   stream_label?: string;
   publisher_host?: "cloud" | "local" | "browser";
   encoder?: "ffmpeg" | "obs";
+  /** MoQ leg only. publisher = fMP4 pipe. ffmpeg-moq = OpenMOQ -f moq. */
+  moq_output?: "publisher" | "ffmpeg-moq";
   publisher_session?: string;
 }): Promise<UploadJob> {
   return request("/uploads", {
