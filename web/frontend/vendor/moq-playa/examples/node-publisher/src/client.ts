@@ -8,7 +8,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { WebTransport, quicheLoaded } from '@fails-components/webtransport';
-import { MoqtConnection } from '@moqt/webtransport';
+import { MoqtConnection } from '@openmoq/webtransport';
 import { nodeSessionToWebTransportLike } from './wt-adapter.js';
 import { relayCertSha256 } from './cert.js';
 
@@ -63,6 +63,7 @@ export async function subscribeCollect(
   track: string,
   expected: number,
   timeoutMs = 10_000,
+  onReady?: () => void,
 ): Promise<ReceivedObject[]> {
   const got: ReceivedObject[] = [];
   let resolveDone!: () => void;
@@ -76,6 +77,7 @@ export async function subscribeCollect(
     },
   });
 
+  onReady?.();
   try {
     await Promise.race([
       done,

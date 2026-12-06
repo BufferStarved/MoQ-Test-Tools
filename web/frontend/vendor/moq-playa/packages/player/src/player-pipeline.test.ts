@@ -19,11 +19,13 @@ import {
   type TrackInfo,
 } from './player-pipeline.js';
 import type { MoqtPlayerConfig } from './config.js';
-import type { DecoderCommand, PlaybackEvent, RecoveryAction, ClockSource, DecoderFeedback } from '@moqt/playback';
+import type { DecoderCommand, PlaybackEvent, RecoveryAction, ClockSource } from '@openmoq/playback';
 import type { CommandDispatcher } from './command-dispatcher.js';
-import type { MediaSourceLike } from './interfaces.js';
+import type { VideoDecoderLike, VideoRendererLike } from './interfaces.js';
 import type { LoggerLike } from './logger.js';
 import type { QualityController } from './quality-controller.js';
+import { varint } from '@openmoq/transport';
+import { SyncController } from '@openmoq/playback';
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -65,6 +67,78 @@ function mockCallbacks(): PipelineCallbacks {
 // ─── createPipelines ─────────────────────────────────────────────────
 
 describe('createPipelines', () => {
+  it.each([
+    { packaging: 'cmaf' as const, decoding: 'mse' as const, videoReference: true },
+    { packaging: 'locmaf' as const, decoding: 'mse' as const, videoReference: true },
+    { packaging: 'loc' as const, decoding: 'mse' as const, videoReference: false },
+    { packaging: 'locmaf' as const, decoding: 'frame' as const, videoReference: false },
+  ])('anchors LOC video without waiting for an absent audio pipeline: $packaging/$decoding', ({ packaging, decoding, videoReference }) => {
+    const decoder: VideoDecoderLike = {
+      configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}),
+      reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onFrame: null, onError: null,
+    };
+    const renderer: VideoRendererLike = {
+      enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(),
+      onFirstFrame: null, onFrameRendered: null, onStall: null,
+    };
+    const result = createPipelines(minimalConfig({ locmafDecoding: decoding,
+      createVideoDecoder: () => decoder, createRenderer: () => renderer,
+    }), mockClock, {
+      video: { codec: 'avc1.64001e', packaging: 'loc' },
+      audio: { codec: packaging === 'loc' ? 'opus' : 'mp4a.40.2', packaging, samplerate: 48000 },
+    }, mockCallbacks());
+    const object = { kind: 'data' as const, trackAlias: varint(1), groupId: varint(0), subgroupId: varint(0),
+      objectId: varint(0), publisherPriority: 128, extensions: undefined, payload: new Uint8Array([1]) };
+    result.videoPipeline!.configure(new Uint8Array([1]));
+    result.videoPipeline!.pushObject(object, { captureTimestamp: 12_345n,
+      videoFrameMarking: { independent: true, startOfFrame: true, endOfFrame: true,
+        discardable: false, baseLayerSync: false, temporalId: 0 } });
+    result.videoPipeline!.tick();
+    expect(result.syncController.hasReference).toBe(videoReference);
+    const frame = { timestamp: 12_345, close: vi.fn() };
+    decoder.onFrame!(frame, 0);
+    expect(renderer.enqueue).toHaveBeenCalledTimes(videoReference ? 1 : 0);
+    if (!videoReference) {
+      result.audioPipeline!.configure(new Uint8Array([1]));
+      result.audioPipeline!.pushObject(object, { captureTimestamp: 12_000n });
+      result.audioPipeline!.tick();
+      expect(result.syncController.hasReference).toBe(true);
+      decoder.onFrame!({ timestamp: 12_346, close: vi.fn() }, 0);
+      expect(renderer.enqueue).toHaveBeenCalledTimes(2);
+    }
+    expect(renderer.enqueue).toHaveBeenCalledWith(frame, expect.any(Number));
+    result.commandDispatcher?.destroy();
+  });
+  it.each([0n, 9_007_199_254_740_993n])('preserves rendered timestamp %s through callbacks and feedback', (timestamp) => {
+    const renderer: VideoRendererLike = {
+      enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(),
+      onFirstFrame: null, onFrameRendered: null, onStall: null,
+    };
+    const callbacks = mockCallbacks();
+    const onFrameRendered = vi.fn((captureTimestampUs: bigint, actualRenderUs: number) => {
+      expect(captureTimestampUs + 1n).toBe(timestamp + 1n);
+      expect(actualRenderUs).toBe(123_456);
+    });
+    callbacks.onFrameRendered = onFrameRendered;
+    const result = createPipelines(minimalConfig({
+      createRenderer: () => renderer,
+      createVideoDecoder: () => ({ configure: vi.fn(), destroy: vi.fn() }) as any,
+    }), mockClock, {
+      video: { codec: 'avc1.64001e', packaging: 'loc' }, audio: undefined,
+    }, callbacks);
+
+    try {
+      renderer.onFrameRendered!(timestamp, 123_456, 120_000);
+      expect(onFrameRendered).toHaveBeenCalledExactlyOnceWith(timestamp, 123_456);
+      expect(callbacks.onFeedback).toHaveBeenCalledExactlyOnceWith({
+        type: 'frame_rendered', mediaType: 'video', captureTimestampUs: timestamp,
+        actualRenderUs: 123_456, scheduledRenderUs: 120_000,
+      });
+    } finally {
+      result.commandDispatcher?.destroy();
+    }
+  });
+
   it('creates video pipeline for LOC track', () => {
     const trackInfo: TrackInfo = {
       video: { codec: 'avc1.64001e', width: 1920, height: 1080, packaging: 'loc' },
@@ -92,6 +166,25 @@ describe('createPipelines', () => {
     };
     const result = createPipelines(minimalConfig(), mockClock, trackInfo, mockCallbacks());
     expect(result.syncController).not.toBeNull();
+  });
+
+  it('gives the default recovery controller the clock, so sustained stalls reduce quality', () => {
+    let nowUs = 0;
+    const clock: ClockSource = { now: () => nowUs };
+    const trackInfo: TrackInfo = {
+      video: { codec: 'avc1.64001e', packaging: 'loc' },
+      audio: undefined,
+    };
+    const { recoveryController } = createPipelines(minimalConfig(), clock, trackInfo, mockCallbacks());
+
+    // Five sustained stalls a second apart: inside the 30s window. Without a
+    // clock the windowed counter never runs and every stall only skips forward.
+    const actions: RecoveryAction['type'][] = [];
+    for (let i = 0; i < 5; i++) {
+      nowUs += 1_000_000;
+      actions.push(recoveryController.evaluate({ type: 'stall', durationMs: 500 }).type);
+    }
+    expect(actions).toEqual(['skip_forward', 'skip_forward', 'skip_forward', 'skip_forward', 'reduce_quality']);
   });
 
   it('creates CommandDispatcher when video decoder factory provided', () => {
@@ -133,6 +226,29 @@ describe('createPipelines', () => {
     const result = createPipelines(config, mockClock, trackInfo, mockCallbacks());
     expect(result.videoPipeline).toBeNull();
     expect(result.mediaSource).not.toBeNull();
+  });
+
+  it('locmaf tracks go through MSE like CMAF — no WebCodecs decoder/renderer, no LOC pipeline (LOCMAF §6)', () => {
+    const createVideoDecoder = vi.fn();
+    const createRenderer = vi.fn();
+    const config = minimalConfig({
+      createMediaSource: () => ({
+        initialize: vi.fn(), appendChunk: vi.fn(), destroy: vi.fn(),
+        onFirstFrame: null, onStall: null, onError: null,
+      }) as any,
+      createVideoDecoder,
+      createRenderer,
+    });
+    const trackInfo: TrackInfo = {
+      video: { codec: 'avc1.640028', packaging: 'locmaf', initData: btoa('ftyp') },
+      audio: undefined,
+    };
+    const result = createPipelines(config, mockClock, trackInfo, mockCallbacks());
+    expect(result.mediaSource).not.toBeNull();
+    expect(result.videoPipeline).toBeNull();
+    expect(createVideoDecoder).not.toHaveBeenCalled();
+    expect(createRenderer).not.toHaveBeenCalled();
+    expect(result.getRenderCushionUs).toBeUndefined();
   });
 
   it('returns null CommandDispatcher when no decoder factories', () => {
@@ -204,7 +320,7 @@ describe('handlePipelineCommand', () => {
   it('dispatches command to CommandDispatcher', () => {
     const dispatcher = { dispatch: vi.fn() } as unknown as CommandDispatcher;
     const emitEvent = vi.fn();
-    const cmd: DecoderCommand = { type: 'decode_video', data: new Uint8Array(10), timestamp: 0, duration: 33333, isKey: true };
+    const cmd: DecoderCommand = { type: 'decode_video', chunk: { type: 'key', data: new Uint8Array(10), timestamp: 0, duration: 33333 }, renderTimeUs: 0 };
     handlePipelineCommand(cmd, undefined, dispatcher, null, emitEvent);
     expect(dispatcher.dispatch).toHaveBeenCalledWith(cmd);
   });
@@ -212,17 +328,18 @@ describe('handlePipelineCommand', () => {
   it('applies commandTransform before dispatch', () => {
     const dispatcher = { dispatch: vi.fn() } as unknown as CommandDispatcher;
     const emitEvent = vi.fn();
-    const cmd: DecoderCommand = { type: 'decode_video', data: new Uint8Array(10), timestamp: 0, duration: 33333, isKey: true };
-    const transform = vi.fn((c: DecoderCommand) => ({ ...c, timestamp: 999 }));
+    const cmd: DecoderCommand = { type: 'decode_video', chunk: { type: 'key', data: new Uint8Array(10), timestamp: 0, duration: 33333 }, renderTimeUs: 0 };
+    const transform = vi.fn((c: DecoderCommand): DecoderCommand => c.type === 'decode_video'
+      ? { ...c, chunk: { ...c.chunk, timestamp: 999 } } : c);
     handlePipelineCommand(cmd, transform, dispatcher, null, emitEvent);
     expect(transform).toHaveBeenCalledWith(cmd);
-    expect(dispatcher.dispatch).toHaveBeenCalledWith(expect.objectContaining({ timestamp: 999 }));
+    expect(dispatcher.dispatch).toHaveBeenCalledWith(expect.objectContaining({ chunk: expect.objectContaining({ timestamp: 999 }) }));
   });
 
   it('suppresses command when transform returns null', () => {
     const dispatcher = { dispatch: vi.fn() } as unknown as CommandDispatcher;
     const emitEvent = vi.fn();
-    const cmd: DecoderCommand = { type: 'decode_video', data: new Uint8Array(10), timestamp: 0, duration: 33333, isKey: true };
+    const cmd: DecoderCommand = { type: 'decode_video', chunk: { type: 'key', data: new Uint8Array(10), timestamp: 0, duration: 33333 }, renderTimeUs: 0 };
     handlePipelineCommand(cmd, () => null, dispatcher, null, emitEvent);
     expect(dispatcher.dispatch).not.toHaveBeenCalled();
     expect(emitEvent).not.toHaveBeenCalled();
@@ -230,7 +347,7 @@ describe('handlePipelineCommand', () => {
 
   it('emits decoder_command event', () => {
     const emitEvent = vi.fn();
-    const cmd: DecoderCommand = { type: 'decode_video', data: new Uint8Array(10), timestamp: 0, duration: 33333, isKey: true };
+    const cmd: DecoderCommand = { type: 'decode_video', chunk: { type: 'key', data: new Uint8Array(10), timestamp: 0, duration: 33333 }, renderTimeUs: 0 };
     handlePipelineCommand(cmd, undefined, null, null, emitEvent);
     expect(emitEvent).toHaveBeenCalledWith(expect.objectContaining({
       type: 'decoder_command',
@@ -270,6 +387,20 @@ describe('handlePipelineEvent', () => {
     expect(emitEvent).toHaveBeenCalledWith(expect.objectContaining({
       type: 'skip_forward', mediaType: 'video',
     }));
+  });
+
+  it('delegates shared clock ownership to the player reset boundary once per tick', () => {
+    const syncController = new SyncController({ clock: mockClock, driftThresholdUs: 30_000 });
+    const reset = vi.spyOn(syncController, 'reset'), resetSync = vi.fn(), setSyncReset = vi.fn();
+    const evt: PlaybackEvent = { type: 'skip_forward', fromGroupId: 3n, toGroupId: 7n };
+    const ctx = { emitEvent: vi.fn(), log: mockLog, syncController,
+      resetSync, syncResetThisTick: false, setSyncResetThisTick: setSyncReset,
+      recoveryHook: (a: RecoveryAction) => a };
+    handlePipelineEvent('video', evt, ctx);
+    expect(resetSync).toHaveBeenCalledOnce(); expect(reset).not.toHaveBeenCalled();
+    expect(setSyncReset).toHaveBeenCalledExactlyOnceWith(true);
+    handlePipelineEvent('video', evt, { ...ctx, syncResetThisTick: true });
+    expect(resetSync).toHaveBeenCalledOnce();
   });
 
   it('does not double-reset sync within same tick', () => {
@@ -327,7 +458,7 @@ describe('handleRecoveryAction', () => {
   it('peeks lower quality via QualityController (non-mutating)', () => {
     const qc = { peekLowerVideoQuality: vi.fn(() => ({ name: 'low', codec: 'avc1', bitrate: 500_000 })) };
     const callbacks = { onQualityReduced: vi.fn(), onResubscribe: vi.fn(), onTerminate: vi.fn() };
-    const action: RecoveryAction = { type: 'reduce_quality' };
+    const action: RecoveryAction = { type: 'reduce_quality', reason: 'repeated gaps' };
     handleRecoveryAction(action, 'video', qc as unknown as QualityController, mockLog, callbacks);
     expect(qc.peekLowerVideoQuality).toHaveBeenCalled();
     expect(callbacks.onQualityReduced).toHaveBeenCalled();

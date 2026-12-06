@@ -109,7 +109,7 @@ export function ResultCharts({
                 "Send rate is outbound publish throughput.",
                 "Client memory is ffmpeg / publisher RSS on this machine.",
                 "Client network jitter is RTT variation on the publisher side of the path.",
-                "Encode lag, encode speed, and FPS stability come from ffmpeg progress while publishing.",
+                "Encode lag, encode speed, and frame-rate variation come from ffmpeg progress while publishing.",
                 "Picture-quality scores appear when Score picture quality is on.",
               ]}
             />
@@ -154,7 +154,7 @@ export function ResultCharts({
               hasData(points, "fps_stability") ||
               hasData(points, "speed")) && (
               <MetricChart
-                title="Encode lag / encode speed / FPS stability"
+                title="Encode lag / encode speed / frame-rate variation"
                 metricKey="encode_lag_ms"
                 data={points}
                 series={encodeGroup.series.filter(
@@ -390,7 +390,7 @@ export function ResultCharts({
             )}
             {(hasData(points, "playback_buffer_sec") || isWebrtc || isMoq) && (
               <MetricChart
-                title="Buffer size"
+                title="Buffer ahead"
                 metricKey="playback_buffer_sec"
                 data={points}
                 series={playbackGroup.series.filter((series) => series.key === "playback_buffer_sec")}

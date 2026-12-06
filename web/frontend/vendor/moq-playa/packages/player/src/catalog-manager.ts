@@ -19,29 +19,36 @@
  * @module
  */
 
-import type { CatalogState } from '@moqt/msf';
+import type { CatalogState } from '@openmoq/msf';
+import type { CatalogNamespaceContext } from '@openmoq/msf';
 import {
     parseMsfCatalog,
     parseDeltaUpdate,
     applyCatalogUpdate,
+    parseMsf02Delta,
+    applyMsf02Delta,
     parseMsf01Delta,
     applyMsf01Delta,
     parseCatalogFormat01,
     applyCf01Patch,
-} from '@moqt/msf';
+} from '@openmoq/msf';
 
 /**
  * Manages catalog state across independent catalogs and delta updates.
  */
 export class CatalogManager {
     /**
-     * Catalog namespace — used for namespace inheritance (§5.1.10).
-     * Tracks without explicit namespace inherit this value.
+     * The namespace this catalog was retrieved under, as the CONTEXT the
+     * parsers resolve against (§5.1.10 / msf-01 §5.2.2): a tuple is used
+     * verbatim, a string is catalog text. Joining a tuple into text here
+     * would re-split `['live/show']` into two fields and make it a different
+     * wire namespace from the one the player subscribes on.
      */
-    private readonly catalogNamespace: string;
+    private readonly catalogNamespace: CatalogNamespaceContext;
 
     /** Current materialized catalog state. Null until first catalog received. */
     private state: CatalogState | null = null;
+    private _wireFormat: 'msf-00' | 'msf-01' | 'msf-02' | 'catalogformat-01' | null = null;
 
     /** Number of catalog objects processed. */
     private _objectCount = 0;
@@ -65,7 +72,7 @@ export class CatalogManager {
     /** Last applied location (location-aware path only). */
     private _lastApplied: { group: bigint; object: bigint } | null = null;
 
-    constructor(catalogNamespace: string) {
+    constructor(catalogNamespace: CatalogNamespaceContext) {
         this.catalogNamespace = catalogNamespace;
     }
 
@@ -73,6 +80,9 @@ export class CatalogManager {
     get currentState(): CatalogState | null {
         return this.state;
     }
+
+    /** Last accepted independent format; normalized version 1 does not identify its wire dialect. */
+    get wireFormat() { return this._wireFormat; }
 
     /** Number of catalog objects processed. */
     get objectCount(): number {
@@ -98,6 +108,7 @@ export class CatalogManager {
      */
     reset(): void {
         this.state = null;
+        this._wireFormat = null;
         this._objectCount = 0;
         this.cf01DeltaSupport = false;
         this.lastRawDocument = null;
@@ -206,7 +217,9 @@ export class CatalogManager {
         const text = new TextDecoder().decode(payload);
         const raw: unknown = JSON.parse(text);
 
-        if (Array.isArray(raw)) {
+        if (this.state?.msfDraft === 'draft-02' && typeof raw === 'object' && raw !== null && 'deltaUpdate' in raw) {
+            this.state = applyMsf02Delta(this.state, parseMsf02Delta(payload), this.catalogNamespace);
+        } else if (Array.isArray(raw)) {
             // ── cf01 JSON Patch delta ──────────────────────────────
             if (!this.cf01DeltaSupport || !this.lastRawDocument) {
                 throw new Error(
@@ -274,6 +287,7 @@ export class CatalogManager {
                     version: result.catalog.version,
                     tracks: [...result.catalog.tracks],
                 };
+                this._wireFormat = 'catalogformat-01';
             } else {
                 // MSF-00
                 const catalog = parseMsfCatalog(payload, this.catalogNamespace);
@@ -282,6 +296,7 @@ export class CatalogManager {
                 this.lastRawDocument = null;
                 this.state = {
                     version: catalog.version,
+                    ...(catalog.msfDraft !== undefined ? { msfDraft: catalog.msfDraft } : {}),
                     tracks: [...catalog.tracks],
                     ...(catalog.generatedAt !== undefined
                         ? { generatedAt: catalog.generatedAt }
@@ -302,6 +317,8 @@ export class CatalogManager {
                         ? { publishTracks: catalog.publishTracks }
                         : {}),
                 };
+                this._wireFormat = catalog.msfDraft === 'draft-02' ? 'msf-02'
+                    : typeof obj['version'] === 'number' ? 'msf-00' : 'msf-01';
             }
         }
 

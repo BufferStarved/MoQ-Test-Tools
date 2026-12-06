@@ -40,6 +40,7 @@ import type {
   SubscribeOk,
   RequestOk,
   RequestErrorMsg,
+  Redirect,
   RequestUpdate,
   Fetch,
   FetchOk,
@@ -60,25 +61,39 @@ import type {
 } from './messages.js';
 import type { Location } from '../primitives/location.js';
 import { readVi64, writeVi64, vi64EncodingLength, MAX_VI64 } from '../primitives/vi64.js';
-import { ControlMessageType18, SetupOption18 } from './codes-18.js';
+import { ControlMessageType18, ErrorDetail23, SetupOption18, SetupOption23 } from './codes-18.js';
+import { MAX_CONTROL_MESSAGE_SIZE } from './control-message-size.js';
+import { MessageParam } from './parameters.js';
 import {
   encodeMessageParams18,
   decodeMessageParams18,
   messageParams18EncodingLength,
   DEFAULT_MESSAGE_PARAM_REGISTRY,
+  DRAFT22_MESSAGE_PARAM_REGISTRY,
+  DRAFT23_MESSAGE_PARAM_REGISTRY,
   type MessageParams18,
+  type MessageParamRegistry,
   type MessageParamValue,
 } from './message-params-18.js';
+import { encodeFetchLocationFilter, decodeFetchLocationFilter } from './subscription-filter.js';
 import {
   encodeTrackProperties18,
   decodeTrackProperties18,
   trackProperties18EncodingLength,
 } from './track-properties-18.js';
-import { ProtocolViolationError } from '../errors.js';
+import { ProtocolViolationError, SessionError } from '../errors.js';
 import { validateTrackNamespacePrefix, validateFullTrackName, validateTrackNamespace } from '../primitives/bytes.js';
+import type { RequestStreamDraft } from '../versions.js';
+import { isDraft22, isDraft23 } from '../versions.js';
 
 /** Error Code value that carries an optional Redirect structure (§10.6.2). */
 const REDIRECT_ERROR_CODE = 0x34n;
+/** Error Code that UNSUPPORTED_PROPERTY Error Details accompany (draft-23 §9.4.2.2). */
+const UNSUPPORTED_EXTENSION_ERROR_CODE = 0x33n;
+const ERROR_DETAIL_REDIRECT = BigInt(ErrorDetail23.REDIRECT);
+const ERROR_DETAIL_UNSUPPORTED_PROPERTY = BigInt(ErrorDetail23.UNSUPPORTED_PROPERTY);
+/** Error Details a sender must not repeat; UNSUPPORTED_PROPERTY may (§9.4.2). */
+const ERROR_DETAIL_SINGLETONS = new Set<bigint>([ERROR_DETAIL_REDIRECT]);
 
 /** Read a message's Track Properties, accepting the canonical `trackProperties`
  *  or the deprecated `trackExtensions` alias (empty if neither). */
@@ -159,6 +174,9 @@ const TEXT_DECODER = new TextDecoder();
 /** §10.4: maximum New Session URI length; longer → PROTOCOL_VIOLATION. */
 const GOAWAY_MAX_URI_LENGTH = 8192;
 
+/** draft-22 LOCATION_FILTER (§9.20.9), the 0x21 message parameter. */
+const LOCATION_FILTER_TYPE = 0x21n;
+
 /** §1.4.2: maximum Reason Phrase length in bytes; longer → PROTOCOL_VIOLATION. */
 const REASON_PHRASE_MAX_LENGTH = 1024;
 
@@ -199,6 +217,7 @@ const SETUP_SINGLETONS = new Set<bigint>([
   BigInt(SetupOption18.AUTHORITY),
   BigInt(SetupOption18.MAX_AUTH_TOKEN_CACHE_SIZE),
   BigInt(SetupOption18.MOQT_IMPLEMENTATION),
+  BigInt(SetupOption23.MAX_CONTROL_MESSAGE_SIZE),
 ]);
 
 function setupValueLength(type: bigint, value: SetupOptionValue): number {
@@ -221,14 +240,22 @@ function writeSetupValue(type: bigint, value: SetupOptionValue, buf: Uint8Array,
 }
 
 function encodeSetupOptionMap18(options: SetupOptionMap): Uint8Array {
+  return encodeKvps18(options, SETUP_SINGLETONS, 'Setup Option');
+}
+
+/**
+ * Encode delta-typed Key-Value-Pairs (draft-23 §8.3): even Types carry a vi64,
+ * odd Types length-prefixed bytes. Setup Options and Error Details use it.
+ */
+function encodeKvps18(options: SetupOptionMap, singletons: ReadonlySet<bigint>, what: string): Uint8Array {
   const entries = [...options.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const flat: { delta: bigint; type: bigint; value: SetupOptionValue }[] = [];
   let prev = 0n;
   let len = 0;
   for (const [type, values] of entries) {
     // Sender-side duplicate validation: known singletons must not repeat.
-    if (SETUP_SINGLETONS.has(type) && values.length > 1) {
-      throw new ProtocolViolationError(`Setup Option 0x${type.toString(16)} must not be repeated`);
+    if (singletons.has(type) && values.length > 1) {
+      throw new ProtocolViolationError(`${what} 0x${type.toString(16)} must not be repeated`);
     }
     for (const value of values) {
       const delta = type - prev;
@@ -246,15 +273,17 @@ function encodeSetupOptionMap18(options: SetupOptionMap): Uint8Array {
   return buf;
 }
 
-function decodeSetupOptionMap18(payload: Uint8Array): SetupOptionMap {
+function decodeSetupOptionMap18(payload: Uint8Array, offset = 0): SetupOptionMap {
   const out: SetupOptionMap = new Map();
-  let p = 0;
+  let p = offset;
   let prev = 0n;
   while (p < payload.length) {
     const dt = readVi64(payload, p);
     p += dt.bytesRead;
     const type = prev + dt.value;
-    if (type > MAX_VI64) throw new ProtocolViolationError(`Setup Option type ${type} exceeds 2^64-1`);
+    if (type > MAX_VI64) {
+      throw new ProtocolViolationError(`Setup Option type ${type} exceeds 2^64-1`, Number(SessionError.DELTA_ENCODING_OVERFLOW));
+    }
     prev = type;
     let value: SetupOptionValue;
     if (type % 2n === 0n) {
@@ -279,8 +308,8 @@ function isLocation(v: ParameterValue): v is Location {
   return typeof v === 'object' && v !== null && !(v instanceof Uint8Array) && !Array.isArray(v);
 }
 
-function toTypedParam(type: bigint, v: ParameterValue): MessageParamValue {
-  const kind = DEFAULT_MESSAGE_PARAM_REGISTRY.get(type);
+function toTypedParam(type: bigint, v: ParameterValue, registry: MessageParamRegistry): MessageParamValue {
+  const kind = registry.get(type);
   if (kind === undefined) {
     throw new ProtocolViolationError(`Unknown draft-18 message parameter 0x${type.toString(16)}`);
   }
@@ -303,6 +332,19 @@ function toTypedParam(type: bigint, v: ParameterValue): MessageParamValue {
     case 'bytes':
       if (!(v instanceof Uint8Array)) throw new ProtocolViolationError(`Parameter 0x${type.toString(16)} expects bytes`);
       return { kind: 'bytes', value: v };
+    case 'locationFilter':
+      if (!(v instanceof Uint8Array)) throw new ProtocolViolationError(`Parameter 0x${type.toString(16)} expects a LOCATION_FILTER`);
+      return { kind: 'locationFilter', value: v };
+    case 'paramBlock': {
+      // The semantic value is the counted parameter block draft 22 carries in
+      // its FILL_PARAMETERS; draft 23 writes it with no Length, so it must be
+      // exactly one well-formed block.
+      if (!(v instanceof Uint8Array)) throw new ProtocolViolationError(`Parameter 0x${type.toString(16)} expects a parameter block`);
+      if (decodeMessageParams18(v, 0, registry).bytesRead !== v.length) {
+        throw new ProtocolViolationError(`Parameter 0x${type.toString(16)} block has trailing bytes`);
+      }
+      return { kind: 'paramBlock', value: v };
+    }
     case 'location':
       if (!isLocation(v)) throw new ProtocolViolationError(`Parameter 0x${type.toString(16)} expects Location`);
       return { kind: 'location', group: v.group, object: v.object };
@@ -317,9 +359,35 @@ function toTypedParam(type: bigint, v: ParameterValue): MessageParamValue {
   }
 }
 
-function paramsToTyped(params: Parameters): MessageParams18 {
+/** draft-23 PAUSED (§9.19.18): FORWARD's successor, with the value inverted. */
+const PAUSED_TYPE = 0x11n;
+
+/**
+ * Whether `registry` speaks PAUSED rather than FORWARD (draft 23). The session
+ * keeps the semantic FORWARD parameter on every draft; this bridge rewrites it.
+ */
+function usesPaused(registry: MessageParamRegistry): boolean {
+  return registry.has(PAUSED_TYPE) && !registry.has(MessageParam.FORWARD as bigint);
+}
+
+function paramsToTyped(params: Parameters, registry: MessageParamRegistry): MessageParams18 {
   const out = new Map<bigint, MessageParamValue[]>();
-  for (const [type, values] of params) out.set(type, values.map((v) => toTypedParam(type, v)));
+  for (const [type, values] of params) {
+    if (type === MessageParam.FORWARD) {
+      const value = values[0];
+      if (values.length !== 1 || typeof value !== 'bigint'
+          || (value !== 0n && value !== 1n)) {
+        throw new ProtocolViolationError('FORWARD must be exactly one value, 0 or 1');
+      }
+      if (usesPaused(registry)) {
+        // Absent FORWARD and absent PAUSED both mean "delivering", so only a
+        // present value needs rewriting: PAUSED = 1 - FORWARD.
+        out.set(PAUSED_TYPE, [{ kind: 'uint8', value: value === 0n ? 1 : 0 }]);
+        continue;
+      }
+    }
+    out.set(type, values.map((v) => toTypedParam(type, v, registry)));
+  }
   return out;
 }
 
@@ -332,6 +400,8 @@ function fromTypedParam(v: MessageParamValue): ParameterValue {
       // rather than re-capping through the QUIC Varint range.
       return v.value;
     case 'bytes':
+    case 'locationFilter':
+    case 'paramBlock':
       return v.value;
     case 'location':
       return { group: v.group, object: v.object };
@@ -342,7 +412,19 @@ function fromTypedParam(v: MessageParamValue): ParameterValue {
 
 function typedToParams(typed: MessageParams18): Parameters {
   const out: Parameters = new Map();
-  for (const [type, values] of typed) out.set(type, values.map(fromTypedParam));
+  for (const [type, values] of typed) {
+    if (type === PAUSED_TYPE) {
+      // Only a draft-23 registry decodes 0x11. Expose it as the semantic
+      // FORWARD; a repeated or out-of-range PAUSED is INVALID_PARAMETER.
+      const v = values[0];
+      if (values.length !== 1 || v?.kind !== 'uint8' || v.value > 1) {
+        throw new ProtocolViolationError('PAUSED must be exactly one value, 0 or 1', Number(SessionError.INVALID_PARAMETER));
+      }
+      out.set(MessageParam.FORWARD as bigint, [BigInt(1 - v.value)]);
+      continue;
+    }
+    out.set(type, values.map(fromTypedParam));
+  }
   return out;
 }
 
@@ -352,8 +434,34 @@ const notImplemented = (what: string): never => {
   throw new ProtocolViolationError(`Draft18Codec: ${what} is not yet implemented`);
 };
 
+export { MAX_CONTROL_MESSAGE_SIZE };
+
+const MALFORMED_MESSAGE = Number(SessionError.MALFORMED_MESSAGE);
+
+const unexpectedMessage = (type: bigint): never => {
+  throw new ProtocolViolationError(
+    `Unknown draft-23 control message type 0x${type.toString(16)}`,
+    Number(SessionError.UNEXPECTED_MESSAGE),
+  );
+};
+
 export class Draft18Codec implements ControlCodec {
-  readonly version = 18 as const;
+  /**
+   * @param version 18, or 22 for the draft-22 variant of the same stream
+   *   model (its differing messages branch on this).
+   */
+  constructor(readonly version: RequestStreamDraft = 18) {}
+
+  /** The message-parameter table of this codec's draft. */
+  private get paramRegistry(): MessageParamRegistry {
+    if (isDraft23(this.version)) return DRAFT23_MESSAGE_PARAM_REGISTRY;
+    return isDraft22(this.version) ? DRAFT22_MESSAGE_PARAM_REGISTRY : DEFAULT_MESSAGE_PARAM_REGISTRY;
+  }
+
+  /** Full Track Name rules: draft 23 forbids an empty Track Name (§2.4.1). */
+  private get fullTrackNameRules(): { allowEmptyNamespace: true; forbidEmptyTrackName: boolean } {
+    return { allowEmptyNamespace: true, forbidEmptyTrackName: isDraft23(this.version) };
+  }
 
   encode(msg: ControlMessage): Uint8Array {
     switch (msg.type) {
@@ -370,8 +478,12 @@ export class Draft18Codec implements ControlCodec {
       case 'REQUEST_ERROR':
         return this.frame(ControlMessageType18.REQUEST_ERROR, this.encodeRequestError(msg));
       case 'FETCH':
-        return this.frame(ControlMessageType18.FETCH, this.encodeFetch(msg));
+        return this.frame(ControlMessageType18.FETCH, isDraft22(this.version) ? this.encodeFetch22(msg) : this.encodeFetch(msg));
       case 'FETCH_OK':
+        if (isDraft23(this.version)) {
+          // draft-23 §9.3: a FETCH is answered with REQUEST_OK; 0x18 is reserved.
+          throw new ProtocolViolationError('Draft18Codec: draft 23 answers a FETCH with REQUEST_OK, not FETCH_OK');
+        }
         return this.frame(ControlMessageType18.FETCH_OK, this.encodeFetchOk(msg));
       case 'TRACK_STATUS':
         return this.frame(ControlMessageType18.TRACK_STATUS, this.encodeTrackStatus(msg));
@@ -386,13 +498,18 @@ export class Draft18Codec implements ControlCodec {
       case 'SUBSCRIBE_TRACKS':
         return this.frame(ControlMessageType18.SUBSCRIBE_TRACKS, this.encodeNamespacePrefixRequest(msg.requestId, msg.trackNamespacePrefix, msg.parameters));
       case 'NAMESPACE':
-        return this.frame(ControlMessageType18.NAMESPACE, encodeTuple(msg.trackNamespaceSuffix));
+        return this.frame(ControlMessageType18.NAMESPACE, this.encodeNamespace(msg));
       case 'NAMESPACE_DONE':
         return this.frame(ControlMessageType18.NAMESPACE_DONE, encodeTuple(msg.trackNamespaceSuffix));
       case 'PUBLISH_BLOCKED':
         return this.frame(ControlMessageType18.PUBLISH_BLOCKED, this.encodePublishBlocked(msg));
       case 'GOAWAY':
         return this.frame(ControlMessageType18.GOAWAY, this.encodeGoaway(msg));
+      case 'PUBLISH_STATE_NOTIFY':
+        if (!isDraft22(this.version)) {
+          throw new ProtocolViolationError('Draft18Codec: PUBLISH_STATE_NOTIFY exists only in draft 22');
+        }
+        return this.frame(ControlMessageType18.PUBLISH_STATE_NOTIFY, this.encodeParamsOnly(msg.parameters));
       case 'PUBLISH_NAMESPACE_DONE':
         // draft-18 §3.3.2 removed this message — withdrawal is a request-stream
         // cancellation. It must never reach the wire.
@@ -403,73 +520,139 @@ export class Draft18Codec implements ControlCodec {
   }
 
   decode(buf: Uint8Array, offset: number): { message: DecodedControlMessage; bytesRead: number } {
-    const { value: type, bytesRead: typeBytes } = readVi64(buf, offset);
-    const lenOff = offset + typeBytes;
-    if (lenOff + 2 > buf.length) throw new ProtocolViolationError('draft-18 control frame: truncated length');
-    const payloadLen = (buf[lenOff]! << 8) | buf[lenOff + 1]!;
-    const payloadOff = lenOff + 2;
-    if (payloadOff + payloadLen > buf.length) throw new ProtocolViolationError('draft-18 control frame: truncated payload');
-    const payload = buf.subarray(payloadOff, payloadOff + payloadLen);
-    const total = typeBytes + 2 + payloadLen;
+    const header = this.readHeader(buf, offset);
+    if (header === undefined) {
+      throw new ProtocolViolationError('draft-18 control frame: truncated length', MALFORMED_MESSAGE);
+    }
+    if (header.payloadOff + header.payloadLen > buf.length) {
+      throw new ProtocolViolationError('draft-18 control frame: truncated payload', MALFORMED_MESSAGE);
+    }
+    const payload = buf.subarray(header.payloadOff, header.payloadOff + header.payloadLen);
+    const bytesRead = header.payloadOff + header.payloadLen - offset;
+    if (!isDraft23(this.version)) return { message: this.decodeBody(header.type, payload), bytesRead };
+    try {
+      return { message: this.decodeBody(header.type, payload), bytesRead };
+    } catch (err) {
+      // draft-23 §9: a body that does not parse, or does not fill the Length, is
+      // MALFORMED_MESSAGE unless a more specific code was already attached.
+      if (err instanceof ProtocolViolationError && err.code !== undefined) throw err;
+      if (err instanceof ProtocolViolationError || err instanceof RangeError) {
+        throw new ProtocolViolationError(err.message, MALFORMED_MESSAGE);
+      }
+      throw err;
+    }
+  }
 
+  private decodeBody(type: bigint, payload: Uint8Array): DecodedControlMessage {
     switch (Number(type)) {
       case ControlMessageType18.SETUP:
-        return { message: { type: 'SETUP', setupOptions: decodeSetupOptionMap18(payload) }, bytesRead: total };
+        return { type: 'SETUP', setupOptions: decodeSetupOptionMap18(payload) };
       case ControlMessageType18.SUBSCRIBE:
-        return { message: this.decodeSubscribe(payload), bytesRead: total };
+        return this.decodeSubscribe(payload);
       case ControlMessageType18.REQUEST_UPDATE:
-        return { message: this.decodeRequestUpdate(payload), bytesRead: total };
+        return this.decodeRequestUpdate(payload);
       case ControlMessageType18.SUBSCRIBE_OK:
-        return { message: this.decodeSubscribeOk(payload), bytesRead: total };
+        return this.decodeSubscribeOk(payload);
       case ControlMessageType18.REQUEST_OK:
-        return { message: this.decodeRequestOk(payload), bytesRead: total };
+        return this.decodeRequestOk(payload);
       case ControlMessageType18.REQUEST_ERROR:
-        return { message: this.decodeRequestError(payload), bytesRead: total };
+        return this.decodeRequestError(payload);
       case ControlMessageType18.FETCH:
-        return { message: this.decodeFetch(payload), bytesRead: total };
+        return isDraft22(this.version) ? this.decodeFetch22(payload) : this.decodeFetch(payload);
       case ControlMessageType18.FETCH_OK:
-        return { message: this.decodeFetchOk(payload), bytesRead: total };
+        // draft-23 §9: 0x18 is reserved; a FETCH is answered with REQUEST_OK.
+        if (isDraft23(this.version)) return unexpectedMessage(type);
+        return this.decodeFetchOk(payload);
       case ControlMessageType18.TRACK_STATUS:
-        return { message: this.decodeTrackStatus(payload), bytesRead: total };
+        return this.decodeTrackStatus(payload);
       case ControlMessageType18.PUBLISH_NAMESPACE:
-        return { message: this.decodePublishNamespace(payload), bytesRead: total };
+        return this.decodePublishNamespace(payload);
       case ControlMessageType18.PUBLISH:
-        return { message: this.decodePublish(payload), bytesRead: total };
+        return this.decodePublish(payload);
       case ControlMessageType18.PUBLISH_DONE:
-        return { message: this.decodePublishDone(payload), bytesRead: total };
+        return this.decodePublishDone(payload);
       case ControlMessageType18.SUBSCRIBE_NAMESPACE:
-        return { message: this.decodeSubscribeNamespace(payload), bytesRead: total };
+        return this.decodeSubscribeNamespace(payload);
       case ControlMessageType18.SUBSCRIBE_TRACKS:
-        return { message: this.decodeSubscribeTracks(payload), bytesRead: total };
+        return this.decodeSubscribeTracks(payload);
       case ControlMessageType18.NAMESPACE:
-        return { message: this.decodeNamespaceSuffix('NAMESPACE', payload), bytesRead: total };
+        return isDraft23(this.version) ? this.decodeNamespace23(payload) : this.decodeNamespaceSuffix('NAMESPACE', payload);
       case ControlMessageType18.NAMESPACE_DONE:
-        return { message: this.decodeNamespaceSuffix('NAMESPACE_DONE', payload), bytesRead: total };
+        return this.decodeNamespaceSuffix('NAMESPACE_DONE', payload);
       case ControlMessageType18.PUBLISH_BLOCKED:
-        return { message: this.decodePublishBlocked(payload), bytesRead: total };
+        return this.decodePublishBlocked(payload);
       case ControlMessageType18.GOAWAY:
-        return { message: this.decodeGoaway(payload), bytesRead: total };
+        return this.decodeGoaway(payload);
+      case ControlMessageType18.PUBLISH_STATE_NOTIFY:
+        if (!isDraft22(this.version)) return this.unknownMessage(type);
+        return { type: 'PUBLISH_STATE_NOTIFY', parameters: this.decodeParamsOnly(payload, 'PUBLISH_STATE_NOTIFY') };
       default:
-        return notImplemented(`decode of type 0x${type.toString(16)}`);
+        return this.unknownMessage(type);
     }
+  }
+
+  /** An unknown message type: UNEXPECTED_MESSAGE on draft 23 (§9). */
+  private unknownMessage(type: bigint): never {
+    if (isDraft23(this.version)) return unexpectedMessage(type);
+    return notImplemented(`decode of type 0x${type.toString(16)}`);
   }
 
   peekFrameSize(buf: Uint8Array): number | undefined {
-    let type: { bytesRead: number };
-    try {
-      type = readVi64(buf, 0);
-    } catch {
-      return undefined; // not enough bytes for the type vi64 yet
-    }
-    const headerLen = type.bytesRead + 2;
-    if (buf.length < headerLen) return undefined;
-    const payloadLen = (buf[type.bytesRead]! << 8) | buf[type.bytesRead + 1]!;
-    return headerLen + payloadLen;
+    const header = this.readHeader(buf, 0);
+    return header === undefined ? undefined : header.payloadOff + header.payloadLen;
   }
 
   // ── framing ──────────────────────────────────────────────────────
+  // Type (vi64) + Length + Payload. The Length is 16 bits through draft 22 and
+  // a vi64 from draft 23 (§9), bounded by MAX_CONTROL_MESSAGE_SIZE.
+
+  /**
+   * Read a frame header at `offset`, or `undefined` if its bytes have not all
+   * arrived. The payload itself may still be incomplete.
+   * @throws {ProtocolViolationError} FIELD_LENGTH_EXCEEDED for a draft-23 Length
+   *   above our MAX_CONTROL_MESSAGE_SIZE, before any of the payload is buffered.
+   */
+  private readHeader(buf: Uint8Array, offset: number): { type: bigint; payloadOff: number; payloadLen: number } | undefined {
+    let type: { value: bigint; bytesRead: number };
+    try {
+      type = readVi64(buf, offset);
+    } catch {
+      return undefined; // not enough bytes for the type vi64 yet
+    }
+    const lenOff = offset + type.bytesRead;
+    if (!isDraft23(this.version)) {
+      if (lenOff + 2 > buf.length) return undefined;
+      return { type: type.value, payloadOff: lenOff + 2, payloadLen: (buf[lenOff]! << 8) | buf[lenOff + 1]! };
+    }
+    let len: { value: bigint; bytesRead: number };
+    try {
+      len = readVi64(buf, lenOff);
+    } catch {
+      return undefined;
+    }
+    if (len.value > BigInt(MAX_CONTROL_MESSAGE_SIZE)) {
+      throw new ProtocolViolationError(
+        `control message Length ${len.value} exceeds MAX_CONTROL_MESSAGE_SIZE ${MAX_CONTROL_MESSAGE_SIZE}`,
+        Number(SessionError.FIELD_LENGTH_EXCEEDED),
+      );
+    }
+    return { type: type.value, payloadOff: lenOff + len.bytesRead, payloadLen: Number(len.value) };
+  }
 
   private frame(type: number, payload: Uint8Array): Uint8Array {
+    if (isDraft23(this.version)) {
+      // §9: never send more than the peer's MAX_CONTROL_MESSAGE_SIZE. We never
+      // need more than the default, which every peer must accept (§9.1.8).
+      if (payload.length > MAX_CONTROL_MESSAGE_SIZE) {
+        throw new ProtocolViolationError(`draft-23 control payload exceeds MAX_CONTROL_MESSAGE_SIZE ${MAX_CONTROL_MESSAGE_SIZE}`);
+      }
+      const length = BigInt(payload.length);
+      const out = new Uint8Array(vi64EncodingLength(BigInt(type)) + vi64EncodingLength(length) + payload.length);
+      let p = writeVi64(BigInt(type), out, 0);
+      p += writeVi64(length, out, p);
+      out.set(payload, p);
+      return out;
+    }
     if (payload.length > 0xffff) throw new ProtocolViolationError('draft-18 control payload exceeds 2^16-1');
     const out = new Uint8Array(vi64EncodingLength(BigInt(type)) + 2 + payload.length);
     let p = writeVi64(BigInt(type), out, 0);
@@ -483,18 +666,18 @@ export class Draft18Codec implements ControlCodec {
 
   private encodeSubscribe(msg: Subscribe): Uint8Array {
     // §2.4.1: Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096 bytes.
-    validateFullTrackName(msg.trackNamespace, msg.trackName, { allowEmptyNamespace: true });
-    const typed = paramsToTyped(msg.parameters);
+    validateFullTrackName(msg.trackNamespace, msg.trackName, this.fullTrackNameRules);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(msg.requestId) +
       vi64TupleLength(msg.trackNamespace) +
       vi64BytesLength(msg.trackName) +
-      messageParams18EncodingLength(typed);
+      messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
     p += writeVi64Tuple(msg.trackNamespace, buf, p);
     p += writeVi64Bytes(msg.trackName, buf, p);
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
@@ -503,14 +686,14 @@ export class Draft18Codec implements ControlCodec {
     const rid = readVi64(payload, p); p += rid.bytesRead;
     const ns = readVi64Tuple(payload, p); p += ns.bytesRead;
     const name = readVi64Bytes(payload, p); p += name.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     // SUBSCRIBE has no field after Parameters; any trailing bytes are malformed.
     if (p !== payload.length) {
       throw new ProtocolViolationError('SUBSCRIBE: unexpected trailing bytes after parameters');
     }
     // §2.4.1: validate Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096.
-    validateFullTrackName(ns.value, name.value, { allowEmptyNamespace: true });
+    validateFullTrackName(ns.value, name.value, this.fullTrackNameRules);
     return {
       type: 'SUBSCRIBE',
       requestId: rid.value,
@@ -526,18 +709,18 @@ export class Draft18Codec implements ControlCodec {
 
   private encodeTrackStatus(msg: TrackStatus): Uint8Array {
     // §2.4.1: Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096 bytes.
-    validateFullTrackName(msg.trackNamespace, msg.trackName, { allowEmptyNamespace: true });
-    const typed = paramsToTyped(msg.parameters);
+    validateFullTrackName(msg.trackNamespace, msg.trackName, this.fullTrackNameRules);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(msg.requestId) +
       vi64TupleLength(msg.trackNamespace) +
       vi64BytesLength(msg.trackName) +
-      messageParams18EncodingLength(typed);
+      messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
     p += writeVi64Tuple(msg.trackNamespace, buf, p);
     p += writeVi64Bytes(msg.trackName, buf, p);
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
@@ -546,13 +729,13 @@ export class Draft18Codec implements ControlCodec {
     const rid = readVi64(payload, p); p += rid.bytesRead;
     const ns = readVi64Tuple(payload, p); p += ns.bytesRead;
     const name = readVi64Bytes(payload, p); p += name.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     if (p !== payload.length) {
       throw new ProtocolViolationError('TRACK_STATUS: unexpected trailing bytes after parameters');
     }
     // §2.4.1: validate Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096.
-    validateFullTrackName(ns.value, name.value, { allowEmptyNamespace: true });
+    validateFullTrackName(ns.value, name.value, this.fullTrackNameRules);
     return {
       type: 'TRACK_STATUS',
       requestId: rid.value,
@@ -571,15 +754,15 @@ export class Draft18Codec implements ControlCodec {
     // §2.4.1: PUBLISH_NAMESPACE carries a full Track Namespace (no track name):
     // 0-32 non-empty fields, total ≤ 4096 bytes.
     validateTrackNamespace(msg.trackNamespace, { allowEmpty: true });
-    const typed = paramsToTyped(msg.parameters);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(msg.requestId) +
       vi64TupleLength(msg.trackNamespace) +
-      messageParams18EncodingLength(typed);
+      messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
     p += writeVi64Tuple(msg.trackNamespace, buf, p);
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
@@ -587,7 +770,7 @@ export class Draft18Codec implements ControlCodec {
     let p = 0;
     const rid = readVi64(payload, p); p += rid.bytesRead;
     const ns = readVi64Tuple(payload, p); p += ns.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     if (p !== payload.length) {
       throw new ProtocolViolationError('PUBLISH_NAMESPACE: unexpected trailing bytes after parameters');
@@ -609,21 +792,21 @@ export class Draft18Codec implements ControlCodec {
 
   private encodePublish(msg: Publish): Uint8Array {
     // §2.4.1: Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096 bytes.
-    validateFullTrackName(msg.trackNamespace, msg.trackName, { allowEmptyNamespace: true });
-    const typed = paramsToTyped(msg.parameters);
+    validateFullTrackName(msg.trackNamespace, msg.trackName, this.fullTrackNameRules);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(msg.requestId) +
       vi64TupleLength(msg.trackNamespace) +
       vi64BytesLength(msg.trackName) +
       vi64EncodingLength(msg.trackAlias) +
-      messageParams18EncodingLength(typed) +
+      messageParams18EncodingLength(typed, this.paramRegistry) +
       trackProperties18EncodingLength(trackPropsOf(msg));
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
     p += writeVi64Tuple(msg.trackNamespace, buf, p);
     p += writeVi64Bytes(msg.trackName, buf, p);
     p += writeVi64(msg.trackAlias, buf, p);
-    const params = encodeMessageParams18(typed);
+    const params = encodeMessageParams18(typed, this.paramRegistry);
     buf.set(params, p); p += params.length;
     buf.set(encodeTrackProperties18(trackPropsOf(msg)), p);
     return buf;
@@ -635,12 +818,12 @@ export class Draft18Codec implements ControlCodec {
     const ns = readVi64Tuple(payload, p); p += ns.bytesRead;
     const name = readVi64Bytes(payload, p); p += name.bytesRead;
     const alias = readVi64(payload, p); p += alias.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     const props = decodeTrackProperties18(payload, p); // remaining bytes (empty → {})
     p += props.bytesRead;
     // §2.4.1: validate Track Namespace (0-32 non-empty fields) + Full Track Name ≤ 4096.
-    validateFullTrackName(ns.value, name.value, { allowEmptyNamespace: true });
+    validateFullTrackName(ns.value, name.value, this.fullTrackNameRules);
     return {
       type: 'PUBLISH',
       requestId: rid.value,
@@ -699,15 +882,15 @@ export class Draft18Codec implements ControlCodec {
     prefix: Uint8Array[],
     parameters: Parameters,
   ): Uint8Array {
-    const typed = paramsToTyped(parameters);
+    const typed = paramsToTyped(parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(requestId) +
       vi64TupleLength(prefix) +
-      messageParams18EncodingLength(typed);
+      messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(requestId, buf, 0);
     p += writeVi64Tuple(prefix, buf, p);
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
@@ -719,7 +902,7 @@ export class Draft18Codec implements ControlCodec {
     let p = 0;
     const rid = readVi64(payload, p); p += rid.bytesRead;
     const prefix = readVi64Tuple(payload, p); p += prefix.bytesRead; // 0 fields allowed
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     if (p !== payload.length) {
       throw new ProtocolViolationError(`${name}: unexpected trailing bytes after parameters`);
@@ -771,12 +954,14 @@ export class Draft18Codec implements ControlCodec {
       throw new ProtocolViolationError(`GOAWAY New Session URI length ${uri.length} exceeds maximum ${GOAWAY_MAX_URI_LENGTH} bytes`);
     }
     const timeout = msg.timeout ?? 0n;
+    // draft-22 §9.2 dropped the Request ID.
+    const requestId = isDraft22(this.version) ? undefined : msg.requestId;
     let len = vi64BytesLength(uri) + vi64EncodingLength(timeout);
-    if (msg.requestId !== undefined) len += vi64EncodingLength(msg.requestId);
+    if (requestId !== undefined) len += vi64EncodingLength(requestId);
     const buf = new Uint8Array(len);
     let p = writeVi64Bytes(uri, buf, 0);
     p += writeVi64(timeout, buf, p);
-    if (msg.requestId !== undefined) writeVi64(msg.requestId, buf, p);
+    if (requestId !== undefined) writeVi64(requestId, buf, p);
     return buf;
   }
 
@@ -784,18 +969,21 @@ export class Draft18Codec implements ControlCodec {
     let p = 0;
     const uri = readVi64Bytes(payload, p); p += uri.bytesRead;
     if (uri.value.length > GOAWAY_MAX_URI_LENGTH) {
-      throw new ProtocolViolationError(`GOAWAY New Session URI length ${uri.value.length} exceeds maximum ${GOAWAY_MAX_URI_LENGTH} bytes`);
+      throw new ProtocolViolationError(`GOAWAY New Session URI length ${uri.value.length} exceeds maximum ${GOAWAY_MAX_URI_LENGTH} bytes`,
+        isDraft23(this.version) ? Number(SessionError.FIELD_LENGTH_EXCEEDED) : undefined);
     }
     const timeout = readVi64(payload, p); p += timeout.bytesRead;
     // Request ID is present only on the control stream (§10.4). The codec is
     // context-free: read it iff bytes remain, and expose it optionally.
     let requestId: bigint | undefined;
-    if (p < payload.length) {
+    if (p < payload.length && !isDraft22(this.version)) {
       const rid = readVi64(payload, p); p += rid.bytesRead;
       requestId = rid.value;
     }
     if (p !== payload.length) {
-      throw new ProtocolViolationError(`GOAWAY: ${payload.length - p} trailing bytes after Request ID`);
+      throw new ProtocolViolationError(isDraft22(this.version)
+        ? `GOAWAY: ${payload.length - p} trailing bytes after Timeout`
+        : `GOAWAY: ${payload.length - p} trailing bytes after Request ID`);
     }
     const msg: Goaway = {
       type: 'GOAWAY',
@@ -819,23 +1007,43 @@ export class Draft18Codec implements ControlCodec {
     return { type, trackNamespaceSuffix: suffix.value } as Namespace | NamespaceDone;
   }
 
+  /** NAMESPACE: the suffix, then (draft 23, §9.15) a Parameters block. */
+  private encodeNamespace(msg: Namespace): Uint8Array {
+    const suffix = encodeTuple(msg.trackNamespaceSuffix);
+    if (!isDraft23(this.version)) return suffix;
+    const params = encodeMessageParams18(paramsToTyped(msg.parameters ?? new Map(), this.paramRegistry), this.paramRegistry);
+    const buf = new Uint8Array(suffix.length + params.length);
+    buf.set(suffix, 0);
+    buf.set(params, suffix.length);
+    return buf;
+  }
+
+  private decodeNamespace23(payload: Uint8Array): DecodedControlMessage {
+    const suffix = readVi64Tuple(payload, 0);
+    const params = decodeMessageParams18(payload, suffix.bytesRead, this.paramRegistry);
+    if (suffix.bytesRead + params.bytesRead !== payload.length) {
+      throw new ProtocolViolationError('NAMESPACE: unexpected trailing bytes after Parameters');
+    }
+    return { type: 'NAMESPACE', trackNamespaceSuffix: suffix.value, parameters: typedToParams(params.params) };
+  }
+
   // ── REQUEST_UPDATE (request, §10.9) ─────────────────────────────────
   // Keeps its OWN Request ID; the "Existing Request ID" (target) is omitted —
   // the bidirectional request stream it is sent on identifies the target.
 
   private encodeRequestUpdate(msg: RequestUpdate): Uint8Array {
-    const typed = paramsToTyped(msg.parameters);
-    const len = vi64EncodingLength(msg.requestId) + messageParams18EncodingLength(typed);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
+    const len = vi64EncodingLength(msg.requestId) + messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
   private decodeRequestUpdate(payload: Uint8Array): DecodedControlMessage {
     let p = 0;
     const rid = readVi64(payload, p); p += rid.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     if (p !== payload.length) {
       throw new ProtocolViolationError('REQUEST_UPDATE: unexpected trailing bytes after parameters');
@@ -847,14 +1055,14 @@ export class Draft18Codec implements ControlCodec {
   // ── SUBSCRIBE_OK (response, §10.8 — no Request ID) ─────────────────
 
   private encodeSubscribeOk(msg: SubscribeOk): Uint8Array {
-    const typed = paramsToTyped(msg.parameters);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       vi64EncodingLength(msg.trackAlias) +
-      messageParams18EncodingLength(typed) +
+      messageParams18EncodingLength(typed, this.paramRegistry) +
       trackProperties18EncodingLength(trackPropsOf(msg));
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.trackAlias, buf, 0);
-    const params = encodeMessageParams18(typed);
+    const params = encodeMessageParams18(typed, this.paramRegistry);
     buf.set(params, p); p += params.length;
     buf.set(encodeTrackProperties18(trackPropsOf(msg)), p);
     return buf;
@@ -863,7 +1071,7 @@ export class Draft18Codec implements ControlCodec {
   private decodeSubscribeOk(payload: Uint8Array): DecodedControlMessage {
     let p = 0;
     const alias = readVi64(payload, p); p += alias.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     const props = decodeTrackProperties18(payload, p); // remaining bytes (empty → {})
     p += props.bytesRead;
@@ -879,9 +1087,9 @@ export class Draft18Codec implements ControlCodec {
   // ── REQUEST_OK (response, §10.5 — no Request ID) ───────────────────
 
   private encodeRequestOk(msg: RequestOk): Uint8Array {
-    const typed = paramsToTyped(msg.parameters);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const props = trackPropsOf(msg);
-    const params = encodeMessageParams18(typed);
+    const params = encodeMessageParams18(typed, this.paramRegistry);
     const propBytes = encodeTrackProperties18(props);
     const buf = new Uint8Array(params.length + propBytes.length);
     buf.set(params, 0);
@@ -890,7 +1098,7 @@ export class Draft18Codec implements ControlCodec {
   }
 
   private decodeRequestOk(payload: Uint8Array): DecodedControlMessage {
-    const params = decodeMessageParams18(payload, 0, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, 0, this.paramRegistry);
     // Track Properties are CONTEXT-dependent on a REQUEST_OK: valid for a
     // TRACK_STATUS_OK, but not for PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE /
     // SUBSCRIBE_TRACKS responses. The codec is context-free, so it decodes them
@@ -904,6 +1112,7 @@ export class Draft18Codec implements ControlCodec {
   // ── REQUEST_ERROR (response, §10.6 — no Request ID) ────────────────
 
   private encodeRequestError(msg: RequestErrorMsg): Uint8Array {
+    if (isDraft23(this.version)) return this.encodeRequestError23(msg);
     // §10.6.2: Error Code and Retry Interval are vi64 (full uint64, NOT QUIC-capped).
     // §10.6.2: a Redirect is present iff the Error Code is REDIRECT (0x34).
     const isRedirect = msg.errorCode === REDIRECT_ERROR_CODE;
@@ -944,6 +1153,7 @@ export class Draft18Codec implements ControlCodec {
     const ec = readVi64(payload, p); p += ec.bytesRead;
     const ri = readVi64(payload, p); p += ri.bytesRead;
     const reason = readReasonPhrase18(payload, p); p += reason.bytesRead;
+    if (isDraft23(this.version)) return this.decodeRequestError23(ec.value, ri.value, reason.value, payload, p);
 
     // §10.6.2: the optional Redirect is present iff Error Code is REDIRECT (0x34).
     // A truncated Redirect throws via the vi64 helpers; other contexts are decided
@@ -974,18 +1184,98 @@ export class Draft18Codec implements ControlCodec {
     };
   }
 
+  // draft-23 §9.4.2: Error Details are Key-Value-Pairs to the end of the
+  // message. REDIRECT (0x01) holds draft 22's Redirect fields;
+  // UNSUPPORTED_PROPERTY (0x02) a Property Type, and may repeat.
+
+  private encodeRequestError23(msg: RequestErrorMsg): Uint8Array {
+    const isRedirect = msg.errorCode === REDIRECT_ERROR_CODE;
+    if (msg.redirect && !isRedirect) {
+      throw new ProtocolViolationError('REQUEST_ERROR carries a Redirect but Error Code is not REDIRECT (0x34)');
+    }
+    if (isRedirect && !msg.redirect) {
+      throw new ProtocolViolationError('REQUEST_ERROR with Error Code REDIRECT (0x34) requires a REDIRECT Error Detail');
+    }
+    const details: SetupOptionMap = new Map();
+    for (const [type, values] of msg.errorDetails ?? []) {
+      if (type !== ERROR_DETAIL_REDIRECT && type !== ERROR_DETAIL_UNSUPPORTED_PROPERTY) details.set(type, [...values]);
+    }
+    if (msg.redirect) {
+      validateTrackNamespacePrefix(msg.redirect.trackNamespace);
+      const r = msg.redirect;
+      const bytes = new Uint8Array(vi64BytesLength(r.connectUri) + vi64TupleLength(r.trackNamespace) + vi64BytesLength(r.trackName));
+      let q = writeVi64Bytes(r.connectUri, bytes, 0);
+      q += writeVi64Tuple(r.trackNamespace, bytes, q);
+      writeVi64Bytes(r.trackName, bytes, q);
+      details.set(ERROR_DETAIL_REDIRECT, [bytes]);
+    }
+    if (msg.unsupportedProperties && msg.unsupportedProperties.length > 0) {
+      details.set(ERROR_DETAIL_UNSUPPORTED_PROPERTY, [...msg.unsupportedProperties]);
+    }
+    const detailBytes = encodeKvps18(details, ERROR_DETAIL_SINGLETONS, 'Error Detail');
+    const buf = new Uint8Array(
+      vi64EncodingLength(msg.errorCode) + vi64EncodingLength(msg.retryInterval)
+        + reasonPhrase18Length(msg.errorReason) + detailBytes.length,
+    );
+    let p = writeVi64(msg.errorCode, buf, 0);
+    p += writeVi64(msg.retryInterval, buf, p);
+    p += writeReasonPhrase18(msg.errorReason, buf, p);
+    buf.set(detailBytes, p);
+    return buf;
+  }
+
+  private decodeRequestError23(
+    errorCode: bigint,
+    retryInterval: bigint,
+    errorReason: string,
+    payload: Uint8Array,
+    offset: number,
+  ): DecodedControlMessage {
+    const details = decodeSetupOptionMap18(payload, offset);
+    // Known details on an Error Code they are not defined for are ignored.
+    let redirect: Redirect | undefined;
+    if (errorCode === REDIRECT_ERROR_CODE) {
+      const values = details.get(ERROR_DETAIL_REDIRECT);
+      if (!values || values.length !== 1) {
+        throw new ProtocolViolationError('REQUEST_ERROR REDIRECT needs exactly one REDIRECT Error Detail', MALFORMED_MESSAGE);
+      }
+      const bytes = values[0] as Uint8Array;
+      let p = 0;
+      const uri = readVi64Bytes(bytes, p); p += uri.bytesRead;
+      const ns = readVi64Tuple(bytes, p); p += ns.bytesRead;
+      const name = readVi64Bytes(bytes, p); p += name.bytesRead;
+      if (p !== bytes.length) {
+        throw new ProtocolViolationError('REDIRECT Error Detail: unexpected trailing bytes after Track Name', MALFORMED_MESSAGE);
+      }
+      validateTrackNamespacePrefix(ns.value);
+      redirect = { connectUri: uri.value, trackNamespace: ns.value, trackName: name.value };
+    }
+    const unsupported = errorCode === UNSUPPORTED_EXTENSION_ERROR_CODE
+      ? details.get(ERROR_DETAIL_UNSUPPORTED_PROPERTY) as bigint[] | undefined
+      : undefined;
+    return {
+      type: 'REQUEST_ERROR',
+      errorCode,
+      retryInterval,
+      errorReason,
+      ...(redirect ? { redirect } : {}),
+      ...(unsupported ? { unsupportedProperties: unsupported } : {}),
+      ...(details.size > 0 ? { errorDetails: details } : {}),
+    };
+  }
+
   // ── FETCH (request, §10.12) ─────────────────────────────────────────
   // First message on a new bidi request stream. Keeps its Request ID. The
   // Standalone body uses vi64 Location fields (full uint64, no QUIC cap).
 
   private encodeFetch(msg: Fetch): Uint8Array {
-    const typed = paramsToTyped(msg.parameters);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const f = msg.fetch;
     let bodyLen: number;
     if (f.fetchType === 0x1) {
       // §2.4.1: a standalone FETCH carries a Full Track Name (≤ 4096 bytes, 0-32
       // non-empty namespace fields). Joining fetches carry no name.
-      validateFullTrackName(f.trackNamespace, f.trackName, { allowEmptyNamespace: true });
+      validateFullTrackName(f.trackNamespace, f.trackName, this.fullTrackNameRules);
       bodyLen =
         vi64TupleLength(f.trackNamespace) +
         vi64BytesLength(f.trackName) +
@@ -999,7 +1289,7 @@ export class Draft18Codec implements ControlCodec {
       vi64EncodingLength(msg.requestId) +
       vi64EncodingLength(BigInt(f.fetchType)) +
       bodyLen +
-      messageParams18EncodingLength(typed);
+      messageParams18EncodingLength(typed, this.paramRegistry);
     const buf = new Uint8Array(len);
     let p = writeVi64(msg.requestId, buf, 0);
     p += writeVi64(BigInt(f.fetchType), buf, p);
@@ -1012,7 +1302,7 @@ export class Draft18Codec implements ControlCodec {
       p += writeVi64(f.joiningRequestId, buf, p);
       p += writeVi64(f.joiningStart, buf, p);
     }
-    buf.set(encodeMessageParams18(typed), p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
     return buf;
   }
 
@@ -1030,7 +1320,7 @@ export class Draft18Codec implements ControlCodec {
       const end = readVi64Location(payload, p); p += end.bytesRead;
       // §2.4.1: a standalone FETCH carries a Full Track Name (≤ 4096 bytes, 0-32
       // non-empty namespace fields).
-      validateFullTrackName(ns.value, name.value, { allowEmptyNamespace: true });
+      validateFullTrackName(ns.value, name.value, this.fullTrackNameRules);
       fetch = {
         fetchType: 0x1,
         trackNamespace: ns.value,
@@ -1047,12 +1337,112 @@ export class Draft18Codec implements ControlCodec {
       throw new ProtocolViolationError(`FETCH: invalid Fetch Type 0x${ft.value.toString(16)}`);
     }
 
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     if (p !== payload.length) {
       throw new ProtocolViolationError('FETCH: unexpected trailing bytes after parameters');
     }
     return { type: 'FETCH', requestId: rid.value, fetch, parameters: typedToParams(params.params) };
+  }
+
+  // ── draft-22 FETCH (§9.11): Request ID, Full Track Name, Parameters ──
+  // The range is a LOCATION_FILTER parameter. A StandaloneFetch's draft-18
+  // range maps onto it: the draft-18 End Location's Object is exclusive, with 0
+  // meaning the whole End Group, while the LOCATION_FILTER's EndObject is
+  // inclusive and omitted for a whole group. There is no Joining FETCH: a
+  // subscriber asks for the prefix with FILL_PARAMETERS on its SUBSCRIBE.
+
+  private encodeFetch22(msg: Fetch): Uint8Array {
+    const f = msg.fetch;
+    if (f.fetchType !== 0x1) {
+      throw new ProtocolViolationError('draft-22 has no Joining FETCH; request the prefix with FILL_PARAMETERS');
+    }
+    validateFullTrackName(f.trackNamespace, f.trackName, this.fullTrackNameRules);
+    const parameters = new Map(msg.parameters);
+    if (!parameters.has(LOCATION_FILTER_TYPE)) {
+      const { startLocation: start, endLocation: end } = f;
+      if (end.group < start.group) {
+        throw new ProtocolViolationError(`FETCH End Group ${end.group} < Start Group ${start.group}`);
+      }
+      const fields = [start.group, start.object, end.group - start.group];
+      if (end.object > 0n) fields.push(end.object - 1n);
+      parameters.set(LOCATION_FILTER_TYPE, [encodeFetchLocationFilter(fields)]);
+    }
+    const typed = paramsToTyped(parameters, this.paramRegistry);
+    const len =
+      vi64EncodingLength(msg.requestId) +
+      vi64TupleLength(f.trackNamespace) +
+      vi64BytesLength(f.trackName) +
+      messageParams18EncodingLength(typed, this.paramRegistry);
+    const buf = new Uint8Array(len);
+    let p = writeVi64(msg.requestId, buf, 0);
+    p += writeVi64Tuple(f.trackNamespace, buf, p);
+    p += writeVi64Bytes(f.trackName, buf, p);
+    buf.set(encodeMessageParams18(typed, this.paramRegistry), p);
+    return buf;
+  }
+
+  /**
+   * Decodes a draft-22 FETCH into a StandaloneFetch. An absolute LOCATION_FILTER
+   * with an end maps back to the draft-18 range; a filter that depends on the
+   * Largest Object (one field, or two fields with no end) or no filter at all
+   * gets a start of {0, 0} or its StartGroup/StartObject and an open end
+   * ({2^64-1, 0}), and the LOCATION_FILTER stays in `parameters` for the
+   * receiver to resolve.
+   */
+  private decodeFetch22(payload: Uint8Array): DecodedControlMessage {
+    let p = 0;
+    const rid = readVi64(payload, p); p += rid.bytesRead;
+    const ns = readVi64Tuple(payload, p); p += ns.bytesRead;
+    const name = readVi64Bytes(payload, p); p += name.bytesRead;
+    validateFullTrackName(ns.value, name.value, this.fullTrackNameRules);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
+    p += params.bytesRead;
+    if (p !== payload.length) {
+      throw new ProtocolViolationError('FETCH: unexpected trailing bytes after parameters');
+    }
+    const parameters = typedToParams(params.params);
+    const filter = parameters.get(LOCATION_FILTER_TYPE)?.[0];
+    let fields: bigint[] = [];
+    if (filter !== undefined) {
+      if (!(filter instanceof Uint8Array)) throw new ProtocolViolationError('FETCH: LOCATION_FILTER is not bytes');
+      try {
+        fields = decodeFetchLocationFilter(filter);
+      } catch (e) {
+        throw new ProtocolViolationError(`FETCH: ${(e as Error).message}`);
+      }
+    }
+    const openEnd = { group: MAX_VI64, object: 0n };
+    let startLocation = { group: 0n, object: 0n };
+    let endLocation = openEnd;
+    if (fields.length === 2) {
+      startLocation = { group: fields[0]!, object: fields[1]! };
+    } else if (fields.length >= 3) {
+      startLocation = { group: fields[0]!, object: fields[1]! };
+      const endGroup = fields[0]! + fields[2]!;
+      endLocation = { group: endGroup, object: fields.length === 4 ? fields[3]! + 1n : 0n };
+    }
+    return {
+      type: 'FETCH',
+      requestId: rid.value,
+      fetch: { fetchType: 0x1, trackNamespace: ns.value, trackName: name.value, startLocation, endLocation },
+      parameters,
+    };
+  }
+
+  // ── draft-22 PUBLISH_STATE_NOTIFY (§9.10): Parameters only ──────────
+
+  private encodeParamsOnly(parameters: Parameters): Uint8Array {
+    const typed = paramsToTyped(parameters, this.paramRegistry);
+    return encodeMessageParams18(typed, this.paramRegistry);
+  }
+
+  private decodeParamsOnly(payload: Uint8Array, what: string): Parameters {
+    const params = decodeMessageParams18(payload, 0, this.paramRegistry);
+    if (params.bytesRead !== payload.length) {
+      throw new ProtocolViolationError(`${what}: unexpected trailing bytes after parameters`);
+    }
+    return typedToParams(params.params);
   }
 
   // ── FETCH_OK (response, §10.13 — no Request ID) ────────────────────
@@ -1063,16 +1453,16 @@ export class Draft18Codec implements ControlCodec {
     if (msg.endOfTrack !== 0 && msg.endOfTrack !== 1) {
       throw new ProtocolViolationError(`FETCH_OK End Of Track must be 0 or 1, got ${msg.endOfTrack}`);
     }
-    const typed = paramsToTyped(msg.parameters);
+    const typed = paramsToTyped(msg.parameters, this.paramRegistry);
     const len =
       1 + vi64LocationLength(msg.endLocation) +
-      messageParams18EncodingLength(typed) +
+      messageParams18EncodingLength(typed, this.paramRegistry) +
       trackProperties18EncodingLength(trackPropsOf(msg));
     const buf = new Uint8Array(len);
     let p = 0;
     buf[p++] = msg.endOfTrack;
     p += writeVi64Location(msg.endLocation, buf, p);
-    const params = encodeMessageParams18(typed);
+    const params = encodeMessageParams18(typed, this.paramRegistry);
     buf.set(params, p); p += params.length;
     buf.set(encodeTrackProperties18(trackPropsOf(msg)), p);
     return buf;
@@ -1086,7 +1476,7 @@ export class Draft18Codec implements ControlCodec {
       throw new ProtocolViolationError(`FETCH_OK End Of Track must be 0 or 1, got ${endOfTrack}`);
     }
     const end = readVi64Location(payload, p); p += end.bytesRead;
-    const params = decodeMessageParams18(payload, p, DEFAULT_MESSAGE_PARAM_REGISTRY);
+    const params = decodeMessageParams18(payload, p, this.paramRegistry);
     p += params.bytesRead;
     const props = decodeTrackProperties18(payload, p); // remaining bytes (empty → {})
     p += props.bytesRead;

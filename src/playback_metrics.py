@@ -24,6 +24,9 @@ PLAYBACK_FIELD_NAMES = [
     # Kept in its own column precisely so it can never be summed into the
     # player-buffer stage of the latency chain.
     "playback_behind_live_sec",
+    # Playa instruments. Blank when the player has no qualified anchor.
+    "playback_capture_age_ms",
+    "playback_encode_to_glass_ms",
     "playback_rebuffer_sec",
     "playback_error_count",
     "e2e_latency_ms",
@@ -57,6 +60,8 @@ PLAYBACK_NULLABLE_KEYS = (
     "startup_manifest_ms",
     "startup_first_media_ms",
     "startup_first_paint_ms",
+    "playback_capture_age_ms",
+    "playback_encode_to_glass_ms",
 )
 
 PLAYBACK_NUMERIC_FIELD_NAMES = [
@@ -88,6 +93,8 @@ PLAYBACK_GAUGE_KEYS = (
     "playback_buffer_sec",
     "playback_behind_live_sec",
     "e2e_latency_ms",
+    "playback_capture_age_ms",
+    "playback_encode_to_glass_ms",
 )
 
 # First-click / first-join facts. max() so a later lower live e2e cannot

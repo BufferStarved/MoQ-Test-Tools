@@ -25,6 +25,10 @@ def fingerprint_for_host(host: str) -> Optional[str]:
     key = (host or "").strip().lower()
     if not key:
         return None
+    if key in {"127.0.0.1", "localhost", "::1"}:
+        from local_stack import local_cert_sha256
+
+        return local_cert_sha256()
     return MOQ_RELAY_CERT_SHA256.get(key)
 
 
@@ -35,6 +39,9 @@ def fingerprint_for_relay_url(relay_url: str) -> Optional[str]:
     failure (openmoq-record vs Let's Encrypt).
     """
     parsed = urlparse((relay_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return fingerprint_for_host(host)
     if parsed.port == 14433 or ":14433" in (relay_url or ""):
         return None
-    return fingerprint_for_host(parsed.hostname or "")
+    return fingerprint_for_host(host)

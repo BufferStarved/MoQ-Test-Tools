@@ -1,8 +1,7 @@
-diff --git b/packages/player/src/player-pipeline.ts a/packages/player/src/player-pipeline.ts
-index f652c06..6299699 100644
---- b/packages/player/src/player-pipeline.ts
-+++ a/packages/player/src/player-pipeline.ts
-@@ -346,10 +346,11 @@ export function configurePipelines(
+diff --git a/packages/player/src/player-pipeline.ts b/packages/player/src/player-pipeline.ts
+--- a/packages/player/src/player-pipeline.ts
++++ b/packages/player/src/player-pipeline.ts
+@@ -396,10 +396,11 @@
        pipelines.videoPipeline.setCodec(trackInfo.video.codec);
      }
  
@@ -12,7 +11,7 @@ index f652c06..6299699 100644
 -        : new Uint8Array(0);
 +    // LOC: catalog has codec but no initData. Configuring VideoDecoder
 +    // with empty description puts Chrome in Annex-B mode; avcC IDRs then
-+    // never emit (b2969493 decoder=ok frame=-). Wait for LOC VideoConfig.
++    // never emit. Wait for LOC VideoConfig / CMAF initData.
 +    if (trackInfo.video.initData) {
 +      const configBytes = Uint8Array.from(atob(trackInfo.video.initData), c => c.charCodeAt(0));
        pipelines.videoPipeline.configure(configBytes);

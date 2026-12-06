@@ -9,7 +9,32 @@
  * @module
  */
 
+import { identityKey, namespaceFieldsOf, trackIdentityKey } from './track-identity.js';
 import type { CatalogTrack, CatalogState, RenderGroup, AltGroup, TrackConstraints } from './types.js';
+import { SUPPORTED_LOCMAF_VERSIONS, SUPPORTED_PACKAGINGS } from './types.js';
+
+/**
+ * Whether a receiver may subscribe to this track given its packaging and
+ * packaging version.
+ *
+ * Returns false for a packaging not in {@link SUPPORTED_PACKAGINGS}, and for a
+ * `locmaf` track whose `locmafVersion` is not in
+ * {@link SUPPORTED_LOCMAF_VERSIONS}. Such a track MUST NOT be subscribed, but
+ * the catalog remains valid and an alternative packaging of the same source MAY
+ * be selected instead. Codec capability is a separate, runtime concern.
+ *
+ * The `msfDraft` option is accepted for compatibility and no longer changes the
+ * result: an unknown packaging is refused in every catalog draft.
+ * @see draft-ietf-moq-msf-02 §5.2.4
+ * @see draft-einarsson-moq-locmaf-01 §5
+ */
+export function isTrackPackagingSupported(track: CatalogTrack): boolean;
+export function isTrackPackagingSupported(track: CatalogTrack, options: { readonly msfDraft?: 'draft-02' }): boolean;
+export function isTrackPackagingSupported(track: CatalogTrack, _options?: { readonly msfDraft?: 'draft-02' }): boolean {
+    if (!SUPPORTED_PACKAGINGS.includes(track.packaging)) return false;
+    if (track.packaging !== 'locmaf') return true;
+    return track.locmafVersion !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(track.locmafVersion);
+}
 
 /**
  * Group tracks by renderGroup.
@@ -78,6 +103,25 @@ export function groupByAlt(
     }
 
     return { groups, ungrouped };
+}
+
+/**
+ * Select one video switching set. Callers filter unsupported tracks first.
+ * Omission preserves first-group selection and the legacy ungrouped ladder.
+ * An explicit group never falls back to another view.
+ * @see draft-ietf-moq-msf-01 §5.2.12
+ */
+export function selectVideoAltGroup(
+    tracks: readonly CatalogTrack[],
+    altGroup?: number,
+): CatalogTrack[] {
+    const { groups } = groupByAlt(tracks);
+    if (altGroup !== undefined) {
+        const group = groups.find(g => g.altGroup === altGroup);
+        if (!group) throw new Error(`Unknown video altGroup: ${altGroup}`);
+        return [...group.tracks];
+    }
+    return groups.length > 0 ? [...groups[0]!.tracks] : [...tracks];
 }
 
 /**
@@ -155,6 +199,7 @@ export function selectTrack(
 export function resolveDependencies(
     track: CatalogTrack,
     allTracks: readonly CatalogTrack[],
+    options?: { readonly msfDraft?: 'draft-02' },
 ): CatalogTrack[] {
     // Key by namespace + '\0' + name per §5.1.21: dependencies are assumed
     // to be in the same namespace as the declaring track.
@@ -177,10 +222,14 @@ export function resolveDependencies(
 
         visiting.add(key);
 
-        if (t.depends) {
+        if (options?.msfDraft === 'draft-02') {
+            for (const dep of resolveTrackDependencies(t, allTracks, options)) visit(dep);
+        } else if (t.depends) {
             for (const depName of t.depends) {
-                // §5.1.21: namespace of dependencies matches declaring track's namespace
-                const depKey = `${t.namespace ?? ''}\0${depName}`;
+                // msf-01 §5.2.14 / cf01 §3.2.18: a dependency name resolves in
+                // the DECLARING track's namespace, so the key is built from
+                // that track's resolved fields rather than from the name alone.
+                const depKey = identityKey(namespaceFieldsOf(t), depName as string);
                 const dep = byKey.get(depKey);
                 if (!dep) {
                     throw new Error(
@@ -200,7 +249,35 @@ export function resolveDependencies(
     return result;
 }
 
-/** Composite key for track identity: namespace + '\0' + name. */
+/** Composite key for track identity: resolved namespace fields plus name. */
 function trackKey(t: CatalogTrack): string {
-    return `${t.namespace ?? ''}\0${t.name}`;
+    return trackIdentityKey(t);
+}
+
+/**
+ * Resolve direct dependencies to tracks carrying full namespace identities.
+ * MSF-02 §5.2.15 resolves names catalog-wide and numbers to render groups;
+ * omission preserves namespace-scoped names. Order is retained, duplicates
+ * removed, and a render group's declaring track is excluded. No input is mutated.
+ * @throws {Error} if a dependency is unresolved or ambiguous.
+ */
+export function resolveTrackDependencies(
+    track: CatalogTrack, allTracks: readonly CatalogTrack[],
+    options?: { readonly msfDraft?: 'draft-02' },
+): CatalogTrack[] {
+    const result = new Map<string, CatalogTrack>();
+    for (const dep of track.depends ?? []) {
+        const matches = options?.msfDraft === 'draft-02'
+            ? allTracks.filter(t => typeof dep === 'number' ? t.renderGroup === dep : t.name === dep && trackKey(t) !== trackKey(track))
+            : allTracks.filter(t => trackKey(t) === identityKey(namespaceFieldsOf(track), dep as string));
+        if (!matches.length || (typeof dep === 'string' && (matches.length !== 1
+            || (options?.msfDraft === 'draft-02' && trackKey(matches[0]!) === trackKey(track))))) {
+            throw new Error(`Unresolved or ambiguous dependency "${dep}" for "${track.name}" (${options?.msfDraft === 'draft-02' ? 'MSF-02 §5.2.15' : 'MSF-01 §5.2.14'})`);
+        }
+        for (const match of matches) {
+            if (typeof dep === 'number' && trackKey(match) === trackKey(track)) continue;
+            result.set(trackKey(match), match);
+        }
+    }
+    return [...result.values()];
 }

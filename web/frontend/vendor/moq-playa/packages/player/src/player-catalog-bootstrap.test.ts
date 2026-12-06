@@ -10,12 +10,14 @@
  * @see draft-ietf-moq-msf-01 §5, draft-ietf-moq-transport-16 §9.16.2
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MoqtPlayer } from './player.js';
+import { CATALOG_BOOTSTRAP_INACTIVITY_MS } from './catalog-bootstrap.js';
 import type { MoqtPlayerConfig } from './config.js';
-import type { MoqtConnection } from '@moqt/webtransport';
-import type { ControlMessage, MoqtObject, DataStreamHeader } from '@moqt/transport';
-import { varint } from '@moqt/transport';
+import type { MoqtConnection, GoawayNotice } from '@openmoq/webtransport';
+import type { ControlMessage, MoqtObject, DataStreamHeader } from '@openmoq/transport';
+import { varint } from '@openmoq/transport';
+import type { DataStreamTerminal } from '@openmoq/webtransport';
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
 const CATALOG = {
@@ -33,6 +35,7 @@ function createMockAdapter(draft: 14 | 16 | 18 = 16) {
     let nextRequestId = 1n;
     const adapter: any = {
         draftVersion: draft,
+        session: { state: 'established' },
         onMessage: null, onClose: null, onError: null, onDataStream: null,
         onObject: null, onStreamClosed: null, onDatagram: null,
         onNamespaceMessage: null, onQlogEvent: null,
@@ -57,14 +60,30 @@ function createMockAdapter(draft: 14 | 16 | 18 = 16) {
         fetchCancel: vi.fn(async () => { /* noop */ }),
         unsubscribe: vi.fn(async () => { /* noop */ }),
         requestUpdate: vi.fn(async () => { /* noop */ }),
-        trackStatus: vi.fn(async () => varint(99n)),
+    // Mirrors the real contract: the pre-send ownership hook fires between
+    // request-ID allocation and wire emission, so a caller can register before
+    // any response (or a request-stream GOAWAY) can be handled.
+        trackStatus: vi.fn(async (_ns: unknown, _n: unknown, opts?: { onRequestId?: (id: bigint) => void }) => {
+          const requestId = varint(99n);
+          opts?.onRequestId?.(BigInt(requestId));
+          return requestId;
+        }),
         subscribeNamespace: vi.fn(async () => varint(98n)),
         cancelNamespace: vi.fn(async () => { /* noop */ }),
         publishDone: vi.fn(async () => { /* noop */ }),
         _triggerMessage: (msg: ControlMessage) => adapter.onMessage?.(msg),
+    // Delivers an ACCEPTED, scoped notice — the player's GOAWAY entry point.
+    // Stated by the test, never synthesized from a raw message.
+    _triggerGoawayNotice: (notice: GoawayNotice) =>
+      adapter.onGoawayNotice?.(notice, adapter as unknown as MoqtConnection),
         _triggerObject: (streamId: bigint, obj: MoqtObject) => adapter.onObject?.(streamId, obj),
         _triggerDataStream: (streamId: bigint, header: DataStreamHeader) => adapter.onDataStream?.(streamId, header),
-        _triggerStreamClosed: (streamId: bigint, error?: number) => adapter.onStreamClosed?.(streamId, error),
+        /**
+         * Legacy calls default to the terminal their error code implies; the
+         * ambiguity tests pass a kind explicitly.
+         */
+        _triggerStreamClosed: (streamId: bigint, error?: number, terminal?: DataStreamTerminal) =>
+            adapter.onStreamClosed?.(streamId, error, terminal ?? (error === undefined ? 'fin' : 'reset')),
         _triggerClose: (error?: number, reason?: string) => adapter.onClose?.(error, reason),
     };
     return adapter;
@@ -96,15 +115,54 @@ async function loadPlayer(adapter: ReturnType<typeof createMockAdapter>, cfg?: P
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+async function expireCatalogWait(action: () => void): Promise<void> {
+    vi.useFakeTimers();
+    try {
+        action();
+        await vi.advanceTimersByTimeAsync(CATALOG_BOOTSTRAP_INACTIVITY_MS + 1);
+    } finally {
+        vi.useRealTimers();
+    }
+}
+
 /** SUBSCRIBE_OK for the catalog subscription (no LARGEST_OBJECT parameter). */
 function ackCatalog(adapter: ReturnType<typeof createMockAdapter>, reqId = 1n, alias = 1n): void {
     adapter._triggerMessage({
         type: 'SUBSCRIBE_OK', requestId: varint(reqId), trackAlias: varint(alias),
-        parameters: new Map(), trackExtensions: [],
+        parameters: new Map(), trackExtensions: new Map(),
     } as unknown as ControlMessage);
 }
 
 /** Deliver a fetch-stream catalog object for the given fetch reqId. */
+/**
+ * Answer a candidate's required media so a graceful handover can adopt it.
+ *
+ * Readiness is EVIDENCE: the replacement's catalog has to converge through its
+ * own retrieval and every required track has to be accepted before the old
+ * session is retired (draft-22 §7.4.1, 16 §8.4.1, 18 §9.4.1). Before graceful
+ * handover these fixtures could deliver the replacement's catalog after
+ * `migrate()` resolved, because the old session was retired as soon as the
+ * catalog SUBSCRIBE had been SENT; now it comes first.
+ *
+ * This adapter numbers requests 1, 3, 5, … so a candidate's catalog is 1, its
+ * joining FETCH 3, and its media 5 and 7.
+ */
+async function acceptCandidateMedia(
+    adapter: ReturnType<typeof createMockAdapter>,
+    tracks: Array<{ requestId: bigint; trackAlias: bigint }> = [
+        { requestId: 5n, trackAlias: 50n }, { requestId: 7n, trackAlias: 70n },
+    ],
+): Promise<void> {
+    for (const { requestId, trackAlias } of tracks) {
+        await flush();
+        adapter._triggerMessage({
+            type: 'SUBSCRIBE_OK', requestId: varint(requestId), trackAlias: varint(trackAlias),
+            parameters: new Map(), trackExtensions: new Map(),
+        } as unknown as ControlMessage);
+    }
+    await flush(); await flush();
+}
+
 async function deliverFetchObject(
     adapter: ReturnType<typeof createMockAdapter>,
     fetchReqId: bigint, streamId: bigint, groupId: bigint, objectId: bigint, payload: Uint8Array,
@@ -116,6 +174,560 @@ async function deliverFetchObject(
     } as unknown as MoqtObject);
     await flush();
 }
+
+describe.each([14, 16, 18] as const)('draft %i catalog track naming', draft => {
+    it.each([undefined, '.catalog'])('subscribes to %s without changing the namespace', async name => {
+        const adapter = createMockAdapter(draft);
+        const { player } = await loadPlayer(adapter, name === undefined ? {} : { catalogTrackName: name });
+        try {
+            const [namespace, track] = adapter.subscribe.mock.calls[0]!;
+            expect((namespace as Uint8Array[]).map(field => new TextDecoder().decode(field))).toEqual(['live', 'broadcast']);
+            expect(new TextDecoder().decode(track as Uint8Array)).toBe(name ?? 'catalog');
+        } finally { await player.destroy(); }
+    });
+
+    it.each([undefined, '.catalog'])('fetchCatalog uses %s and still parses its result', async name => {
+        const adapter = createMockAdapter(draft);
+        const { player } = await loadPlayer(adapter, name === undefined ? {} : { catalogTrackName: name });
+        try {
+            const snapshot = player.fetchCatalog();
+            const result = snapshot.then(value => ({ value }), error => ({ error }));
+            await flush();
+            const [namespace, track] = adapter.fetch.mock.calls[0]!;
+            const id = BigInt(await adapter.fetch.mock.results[0]!.value);
+            adapter._triggerMessage({ type: 'FETCH_OK', requestId: varint(id), endOfTrack: 0,
+                endLocation: { group: varint(0n), object: varint(1n) }, parameters: new Map(), trackProperties: new Map(),
+            } as ControlMessage);
+            await deliverFetchObject(adapter, id, 400n, 0n, 0n, enc(CATALOG));
+            expect(await result).toMatchObject({ value: { tracks: expect.any(Array) } });
+            expect((namespace as Uint8Array[]).map(field => new TextDecoder().decode(field))).toEqual(['live', 'broadcast']);
+            expect(new TextDecoder().decode(track as Uint8Array)).toBe(name ?? 'catalog');
+        } finally { await player.destroy(); }
+    });
+});
+
+describe('catalog failure state and pending delivery', () => {
+    const players: MoqtPlayer[] = [];
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(async () => {
+        for (const player of players.splice(0)) await player.destroy();
+        vi.useRealTimers();
+    });
+
+    async function playing(cfg?: Partial<MoqtPlayerConfig>) {
+        const adapter = createMockAdapter();
+        const loaded = await loadPlayer(adapter, cfg);
+        players.push(loaded.player);
+        loaded.player.play();
+        return { adapter, ...loaded };
+    }
+
+    function done(adapter: ReturnType<typeof createMockAdapter>, statusCode = 2n) {
+        adapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: 1n,
+            statusCode, streamCount: 1n, errorReason: '' } as ControlMessage);
+    }
+
+    function liveBase(adapter: ReturnType<typeof createMockAdapter>) {
+        adapter._triggerObject(100n, { kind: 'data', trackAlias: 1n, groupId: 0n,
+            subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc(CATALOG),
+        } as MoqtObject);
+    }
+
+    it('strict bootstrap failure commits ERROR before notifying the application and cannot revive', async () => {
+        const { adapter, player, events, errors } = await playing({ catalogBootstrap: 'strict' });
+        const observed: string[] = [];
+        player.on('error', () => observed.push(player.state));
+        adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 3n, errorCode: 1n,
+            retryInterval: 0n, errorReason: 'no joining fetch' } as ControlMessage);
+        expect(player.state).toBe('error');
+        expect(observed).toEqual(['error']);
+        expect(errors).toHaveLength(1);
+        expect((player as unknown as { tickInterval: unknown }).tickInterval).toBeNull();
+        expect((player as unknown as { playbackIntent: boolean }).playbackIntent).toBe(false);
+        ackCatalog(adapter);
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(events).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+        expect(adapter.close).not.toHaveBeenCalled();
+    });
+
+    it('a terminal catalog without a base fails only AFTER the delivery drain', async () => {
+        const { adapter, player, errors } = await playing({ catalogBootstrap: 'subscribe' });
+        ackCatalog(adapter);
+        done(adapter);
+        expect(player.state).toBe('playing');
+        expect(errors).toEqual([]);
+        adapter.subscribe.mock.calls[0]![2].onDrained(1n);
+        expect(player.state).toBe('error');
+        expect(errors).toHaveLength(1);
+    });
+
+    it('a catalog arriving after DONE but before drain still starts playback', async () => {
+        const { adapter, player, errors, events } = await playing({ catalogBootstrap: 'subscribe' });
+        ackCatalog(adapter);
+        done(adapter);
+        liveBase(adapter);
+        adapter.subscribe.mock.calls[0]![2].onDrained(1n);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('playing');
+        expect(events).toEqual(['catalog_received']);
+        expect(errors).toEqual([]);
+    });
+
+    it.each(['listener', 'filter', 'suppressed'] as const)('terminal cleanup survives an error %s', async (kind) => {
+        const { adapter, player } = await playing({ catalogBootstrap: 'strict',
+            ...(kind === 'filter' ? { errorFilter: () => { throw new Error('filter failed'); } }
+                : kind === 'suppressed' ? { errorFilter: () => null } : {}),
+        });
+        const stateChanges: string[] = [];
+        player.on('state_changed', e => stateChanges.push(e.to));
+        if (kind === 'listener') player.on('error', () => { throw new Error('listener failed'); });
+        const fail = () => adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 3n,
+            errorCode: 1n, retryInterval: 0n, errorReason: 'no joining fetch' } as ControlMessage);
+        if (kind === 'suppressed') fail();
+        else expect(fail).toThrow(`${kind} failed`);
+        expect(player.state).toBe('error');
+        expect(stateChanges).toEqual(['error']);
+        expect((player as unknown as { tickInterval: unknown }).tickInterval).toBeNull();
+        expect(adapter.unsubscribe).toHaveBeenCalledWith(1n);
+    });
+
+    it('a stalled catalog emits one nonfatal diagnostic and a delayed catalog can still converge', async () => {
+        const { adapter, player, errors, events } = await playing();
+        ackCatalog(adapter);
+        // Progress keeps the joining attempt alive beyond the diagnostic deadline.
+        adapter._triggerDataStream(100n, { type: 'fetch', header: { requestId: 3n } } as DataStreamHeader);
+        adapter._triggerMessage({ type: 'FETCH_OK', requestId: 3n, endOfTrack: 0,
+            endLocation: { group: 0n, object: 2n }, parameters: new Map(), trackExtensions: new Map(),
+        } as ControlMessage);
+        for (let i = 0; i < 3; i++) {
+            await vi.advanceTimersByTimeAsync(4000);
+            const payload = i === 0 ? CATALOG : { deltaUpdate: [{ op: 'add', tracks: [{
+                name: `caption-${i}`, packaging: 'loc', renderGroup: 1, isLive: true, role: 'caption', codec: 'wvtt',
+            }] }] };
+            adapter._triggerObject(100n, { kind: 'data', trackAlias: 0n, groupId: 0n,
+                subgroupId: 0n, objectId: BigInt(i), publisherPriority: 128, payload: enc(payload),
+            } as MoqtObject);
+        }
+        expect(player.state).toBe('playing');
+        expect(errors).toEqual([expect.objectContaining({ severity: 'transient', source: 'catalog', code: 0x1204 })]);
+        adapter._triggerStreamClosed(100n);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received']);
+        expect(player.state).toBe('playing');
+        expect(errors).toHaveLength(1);
+    });
+
+    it('an empty track can wait for its first catalog without a timeout error', async () => {
+        const { adapter, player, errors, events } = await playing();
+        ackCatalog(adapter);
+        adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 3n, errorCode: 0x11n,
+            retryInterval: 0n, errorReason: 'empty' } as ControlMessage);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(errors).toEqual([]);
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received']);
+        expect(player.state).toBe('playing');
+    });
+
+    it('initial malformed legacy catalog is terminal, while a malformed delta preserves playback', async () => {
+        for (const hasBase of [false, true]) {
+            const { adapter, player, events, errors } = await playing({ catalogBootstrap: 'subscribe' });
+            ackCatalog(adapter);
+            if (hasBase) { liveBase(adapter); await vi.advanceTimersByTimeAsync(0); }
+            adapter._triggerObject(101n, { kind: 'data', trackAlias: 1n, groupId: 1n,
+                subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc({ version: null }),
+            } as MoqtObject);
+            expect(player.state).toBe(hasBase ? 'playing' : 'error');
+            expect(errors).toEqual([expect.objectContaining({ severity: hasBase ? 'degraded' : 'fatal' })]);
+            if (!hasBase) {
+                liveBase(adapter);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(events).toEqual([]);
+            }
+        }
+    });
+
+    it('a catalog refusal on a borrowed connection stops only the player subscriptions', async () => {
+        const adapter = createMockAdapter();
+        const player = makePlayer(adapter, { connection: adapter as unknown as MoqtConnection,
+            knownTracks: { video: { name: 'video', codec: 'av01.0.08M.10', width: 1920, height: 1080 } },
+        });
+        players.push(player);
+        await player.load();
+        player.play();
+        adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 1n, errorCode: 0x10n,
+            retryInterval: 0n, errorReason: 'not published' } as ControlMessage);
+        expect(player.state).toBe('error');
+        expect(adapter.unsubscribe).toHaveBeenCalledWith(3n);
+        expect(adapter.close).not.toHaveBeenCalled();
+        expect(adapter.connect).not.toHaveBeenCalled();
+    });
+
+    it.each(['subscribe', 'strict'] as const)('media subscription failure after a valid %s catalog commits ERROR', async (mode) => {
+        const { adapter, player, errors } = await playing({ catalogBootstrap: mode });
+        ackCatalog(adapter);
+        adapter.subscribe.mockRejectedValueOnce(new Error('media stream unavailable'));
+        if (mode === 'subscribe') liveBase(adapter);
+        else {
+            adapter._triggerDataStream(100n, { type: 'fetch', header: { requestId: 3n } } as DataStreamHeader);
+            adapter._triggerObject(100n, { kind: 'data', trackAlias: 0n, groupId: 0n,
+                subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc(CATALOG),
+            } as MoqtObject);
+            adapter._triggerMessage({ type: 'FETCH_OK', requestId: 3n, endOfTrack: 0,
+                endLocation: { group: 0n, object: 1n }, parameters: new Map(), trackExtensions: new Map(),
+            } as ControlMessage);
+            adapter._triggerStreamClosed(100n);
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('error');
+        expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', message: expect.stringContaining('media stream unavailable') })]);
+    });
+
+    it.each([true, false])('a pending known-track send cannot survive catalog failure (preallocated=%s)', async (preallocated) => {
+        const adapter = createMockAdapter();
+        const subscribe = adapter.subscribe.getMockImplementation()!;
+        let finish!: () => void;
+        adapter.subscribe.mockImplementation(async (ns: unknown, name: Uint8Array, opts?: { onRequestId?: (id: bigint) => void }) => {
+            const id = await subscribe(ns, name, preallocated ? opts : undefined);
+            if (new TextDecoder().decode(name) === 'video') await new Promise<void>(resolve => { finish = resolve; });
+            return id;
+        });
+        const player = makePlayer(adapter, { connection: adapter as unknown as MoqtConnection,
+            knownTracks: { video: { name: 'video', codec: 'av01.0.08M.10', width: 1920, height: 1080 } },
+        });
+        players.push(player);
+        const tracks: string[] = [];
+        player.on('track_subscribed', e => tracks.push(e.trackName));
+        const loading = player.load();
+        await vi.advanceTimersByTimeAsync(0);
+        adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 1n, errorCode: 0x10n,
+            retryInterval: 0n, errorReason: 'not published' } as ControlMessage);
+        finish();
+        await loading;
+        expect(player.state).toBe('error');
+        expect(tracks).toEqual([]);
+        expect((player as unknown as { activeSubscriptions: Map<bigint, unknown> }).activeSubscriptions.size).toBe(0);
+        expect(adapter.unsubscribe).toHaveBeenCalledWith(3n);
+        expect(adapter.close).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('a delayed media send cannot revive a failed catalog (preallocated=%s)', async (preallocated) => {
+        const { adapter, player } = await playing({ catalogBootstrap: 'subscribe' });
+        ackCatalog(adapter);
+        const subscribe = adapter.subscribe.getMockImplementation()!;
+        const finishes: Array<() => void> = [];
+        adapter.subscribe.mockImplementation(async (ns: unknown, name: Uint8Array, opts?: { onRequestId?: (id: bigint) => void }) => {
+            const id = await subscribe(ns, name, preallocated ? opts : undefined);
+            await new Promise<void>(resolve => { finishes.push(resolve); });
+            return id;
+        });
+        const tracks = vi.fn();
+        player.on('track_subscribed', tracks);
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(0);
+        adapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: 1n,
+            statusCode: 1n, streamCount: 0n, errorReason: 'unauthorized',
+        } as ControlMessage);
+        for (const finish of finishes) finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('error');
+        expect(tracks).not.toHaveBeenCalled();
+        expect((player as unknown as { activeSubscriptions: Map<bigint, unknown> }).activeSubscriptions.size).toBe(0);
+        expect(adapter.unsubscribe).toHaveBeenCalledWith(3n);
+    });
+
+    it('catalog_received re-entry cannot start media after a fatal catalog terminal', async () => {
+        const { adapter, player } = await playing({ catalogBootstrap: 'subscribe' });
+        ackCatalog(adapter);
+        player.on('catalog_received', () => adapter._triggerMessage({ type: 'PUBLISH_DONE',
+            requestId: 1n, statusCode: 1n, streamCount: 0n, errorReason: 'unauthorized',
+        } as ControlMessage));
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('error');
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['subscribe', 'strict'] as const)('fatal re-entry during %s catalog_raw cannot publish readiness or subscribe media', async (mode) => {
+        const { adapter, player, events, errors } = await playing({ catalogBootstrap: mode });
+        ackCatalog(adapter);
+        player.on('catalog_raw', () => adapter._triggerMessage({ type: 'PUBLISH_DONE',
+            requestId: 1n, statusCode: 1n, streamCount: 1n, errorReason: 'unauthorized',
+        } as ControlMessage));
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('error');
+        expect(events).toEqual([]);
+        expect(errors).toHaveLength(1);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('throwing output cleanup does not censor either terminal publication', async () => {
+        const { adapter, player, errors } = await playing({ catalogBootstrap: 'strict' });
+        const transitions: string[] = [];
+        player.on('state_changed', e => transitions.push(e.to));
+        (player as unknown as { commandDispatcher: unknown }).commandDispatcher = {
+            flush: () => { throw new Error('flush failed'); }, destroy: vi.fn(),
+        };
+        expect(() => adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 3n,
+            errorCode: 1n, retryInterval: 0n, errorReason: 'no joining fetch',
+        } as ControlMessage)).toThrow('flush failed');
+        expect(player.state).toBe('error');
+        expect(transitions).toEqual(['error']);
+        expect(errors).toHaveLength(1);
+    });
+
+    it('fatal catalog failure cancels a migration awaiting its transport factory', async () => {
+        let resolveTransport!: (value: never) => void;
+        const transport = { close: vi.fn() };
+        let creates = 0;
+        const { adapter, player } = await playing({ catalogBootstrap: 'strict',
+            createTransport: async () => ++creates === 1 ? {} as never
+                : new Promise<never>(resolve => { resolveTransport = resolve; }),
+        });
+        const candidate = createMockAdapter();
+        const migrated = vi.fn();
+        player.on('session_migrated', migrated);
+        const migration = player.migrate(candidate as unknown as MoqtConnection).then(() => null, err => err);
+        adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: 3n,
+            errorCode: 1n, retryInterval: 0n, errorReason: 'no joining fetch',
+        } as ControlMessage);
+        resolveTransport(transport as never);
+        await vi.advanceTimersByTimeAsync(0);
+        // Let the old behavior finish too, so the test distinguishes a false
+        // successful commit rather than timing out on the mock handshake.
+        candidate._connectResolve?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await migration).toBeInstanceOf(Error);
+        expect(player.state).toBe('error');
+        expect(candidate.connect).not.toHaveBeenCalled();
+        expect(transport.close).toHaveBeenCalledOnce();
+        expect(candidate.close).toHaveBeenCalled();
+        expect(migrated).not.toHaveBeenCalled();
+    });
+
+    it.each((['main', 'recovery'] as const).flatMap(path =>
+        (['callback-less', 'delayed-allocation', 'preallocated'] as const).map(allocation => ({ path, allocation }))))(
+        '$path catalog ownership is retired after terminal failure ($allocation)', async ({ path, allocation }) => {
+            const { adapter, player } = await playing({ catalogBootstrap: 'subscribe' });
+            ackCatalog(adapter);
+            liveBase(adapter);
+            await vi.advanceTimersByTimeAsync(0);
+            const subscribe = adapter.subscribe.getMockImplementation()!;
+            let finish!: () => void;
+            let emitted = false;
+            let allocatedId: bigint | undefined;
+            adapter.subscribe.mockImplementationOnce(async (ns: unknown, name: Uint8Array, opts?: { onRequestId?: (id: bigint) => void }) => {
+                const gate = new Promise<void>(resolve => { finish = resolve; });
+                if (allocation === 'delayed-allocation') await gate;
+                const id = await subscribe(ns, name, allocation === 'callback-less' ? undefined : opts);
+                emitted = true;
+                allocatedId = BigInt(id);
+                if (allocation !== 'delayed-allocation') await gate;
+                return id;
+            });
+            const internals = player as unknown as { subscribeCatalog(conn: MoqtConnection): Promise<void>; beginCatalogRecovery(conn: MoqtConnection): void; catalogSlots: { catalogRequestId: bigint; catalogRecovery: unknown } };
+            const pending = path === 'main'
+                ? internals.subscribeCatalog(adapter as unknown as MoqtConnection).catch(err => err)
+                : (internals.beginCatalogRecovery(adapter as unknown as MoqtConnection), Promise.resolve());
+            await vi.advanceTimersByTimeAsync(0);
+            adapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: internals.catalogSlots.catalogRequestId,
+                statusCode: 1n, streamCount: 0n, errorReason: 'unauthorized',
+            } as ControlMessage);
+            finish();
+            await pending;
+            await vi.advanceTimersByTimeAsync(0);
+            expect(player.state).toBe('error');
+            if (allocation === 'delayed-allocation') expect(emitted).toBe(false);
+            else expect(adapter.unsubscribe.mock.calls.filter(([id]: [bigint]) => id === allocatedId)).toHaveLength(1);
+            expect(internals.catalogSlots.catalogRecovery).toBeNull();
+            expect(adapter.close).not.toHaveBeenCalled();
+        });
+
+    it('recovery adoption before send completion preserves the promoted subscription', async () => {
+        const { adapter, player, events, errors } = await playing({ catalogBootstrap: 'subscribe' });
+        ackCatalog(adapter);
+        liveBase(adapter);
+        await vi.advanceTimersByTimeAsync(0);
+        const subscribe = adapter.subscribe.getMockImplementation()!;
+        let finish!: () => void;
+        let candidateId!: bigint;
+        adapter.subscribe.mockImplementationOnce(async (ns: unknown, name: Uint8Array, opts?: { onRequestId?: (id: bigint) => void }) => {
+            candidateId = BigInt(await subscribe(ns, name, opts));
+            await new Promise<void>(resolve => { finish = resolve; });
+            return candidateId;
+        });
+        done(adapter, 0x6n);
+        adapter.subscribe.mock.calls[0]![2].onDrained(1n);
+        await vi.advanceTimersByTimeAsync(0);
+        ackCatalog(adapter, candidateId, 9n);
+        adapter._triggerObject(400n, { kind: 'data', trackAlias: 9n, groupId: 10n,
+            subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc(CATALOG),
+        } as MoqtObject);
+        expect(events).toEqual(['catalog_received', 'catalog_updated']);
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(player.state).toBe('playing');
+        expect(errors).toEqual([]);
+        expect(adapter.unsubscribe).not.toHaveBeenCalledWith(candidateId);
+        expect((player as unknown as { catalogSlots: { catalogRequestId: bigint } }).catalogSlots.catalogRequestId).toBe(candidateId);
+    });
+});
+
+describe('catalog retry with Joining FETCH', () => {
+    const players: MoqtPlayer[] = [];
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(async () => {
+        for (const player of players.splice(0)) await player.destroy();
+        vi.useRealTimers();
+    });
+
+    function rejectCatalog(adapter: ReturnType<typeof createMockAdapter>, requestId: bigint, retryInterval: bigint) {
+        adapter._triggerMessage({
+            type: 'REQUEST_ERROR', requestId, errorCode: 0x10n,
+            retryInterval, errorReason: 'Track not found',
+        } as ControlMessage);
+    }
+
+    function completeFetch(adapter: ReturnType<typeof createMockAdapter>, requestId: bigint) {
+        adapter._triggerDataStream(100n, { type: 'fetch', header: { requestId } } as DataStreamHeader);
+        adapter._triggerObject(100n, {
+            kind: 'data', trackAlias: varint(0), groupId: varint(10), subgroupId: varint(0),
+            objectId: varint(0), publisherPriority: 128, extensions: undefined, payload: enc(CATALOG),
+        } as MoqtObject);
+        adapter._triggerMessage({
+            type: 'FETCH_OK', requestId, endOfTrack: 0,
+            endLocation: { group: 10n, object: 1n }, parameters: new Map(), trackExtensions: new Map(),
+        } as ControlMessage);
+        adapter._triggerStreamClosed(100n);
+    }
+
+    it.each(([16, 18] as const).flatMap(draft => [undefined, '.catalog'].map(name => ({ draft, name }))))(
+      'draft $draft: retries $name with a new subscription and matching Joining FETCH', async ({ draft, name }) => {
+        const adapter = createMockAdapter(draft);
+        const { player, events, errors } = await loadPlayer(adapter, name === undefined ? {} : { catalogTrackName: name });
+        players.push(player);
+        rejectCatalog(adapter, 1n, 2001n);
+        expect(adapter.fetchCancel).toHaveBeenCalledWith(3n);
+        await vi.advanceTimersByTimeAsync(1999);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(2);
+        expect(new TextDecoder().decode(adapter.subscribe.mock.calls[1]![1] as Uint8Array)).toBe(name ?? 'catalog');
+        expect(adapter.subscribe.mock.calls[1]![2]).toMatchObject({
+            subscriptionFilter: { type: 'LargestObject' }, terminalDelivery: 'drain',
+        });
+        expect(adapter.joiningFetch).toHaveBeenCalledTimes(2);
+        expect(adapter.joiningFetch.mock.calls[1]![0]).toMatchObject({
+            joiningRequestId: 5n, joiningFetchType: 'relative', joiningStart: 0n,
+        });
+
+        ackCatalog(adapter, 5n, 40n);
+        completeFetch(adapter, 7n);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received']);
+        expect(errors).toEqual([]);
+        const subscriptions = adapter.subscribe.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(subscriptions);
+    });
+
+    it('does not retry or enter fallback when the relay says not to retry', async () => {
+        const adapter = createMockAdapter();
+        const { player, errors } = await loadPlayer(adapter);
+        players.push(player);
+        rejectCatalog(adapter, 1n, 0n);
+        expect(adapter.fetchCancel).toHaveBeenCalledWith(3n);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+        expect(adapter.joiningFetch).toHaveBeenCalledTimes(1);
+        expect(adapter.fetch).not.toHaveBeenCalled();
+        expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', source: 'catalog' })]);
+        expect(player.state).toBe('error');
+    });
+
+    it('a peer-directed retry longer than the watchdog deadline remains pending and can succeed', async () => {
+        const adapter = createMockAdapter();
+        const { player, events, errors } = await loadPlayer(adapter);
+        players.push(player);
+        player.play();
+        rejectCatalog(adapter, 1n, 15_001n);
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+        expect(player.state).toBe('playing');
+        expect(errors).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        ackCatalog(adapter, 5n, 40n);
+        completeFetch(adapter, 7n);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received']);
+        expect(errors).toEqual([]);
+    });
+
+    it('a local send failure on the retry is terminal rather than silently waiting forever', async () => {
+        const adapter = createMockAdapter();
+        const { player, errors } = await loadPlayer(adapter);
+        players.push(player);
+        player.play();
+        rejectCatalog(adapter, 1n, 1001n);
+        adapter.subscribe.mockRejectedValueOnce(new Error('request stream unavailable'));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(player.state).toBe('error');
+        expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', message: expect.stringContaining('request stream unavailable') })]);
+    });
+
+    const lateSendCases = (['catalog-first', 'known-tracks'] as const).flatMap((mode) =>
+        (['resolves', 'rejects'] as const).map((outcome) => ({ mode, outcome })));
+    it.each(lateSendCases)('$mode: keeps the retry authoritative when the refused send $outcome late', async ({ mode, outcome }) => {
+        const adapter = createMockAdapter(18);
+        const error = new Error('Refused request stream closed');
+        let completeFirst!: () => void;
+        const subscribe = adapter.subscribe.getMockImplementation()!;
+        adapter.subscribe.mockImplementationOnce(async (ns: unknown, name: unknown, options?: { onRequestId?: (id: bigint) => void }) => {
+            const id = await subscribe(ns, name, options);
+            rejectCatalog(adapter, id, 1001n);
+            await new Promise<void>((resolve) => { completeFirst = resolve; });
+            if (outcome === 'rejects') throw error;
+            return id;
+        });
+        const player = makePlayer(adapter, mode === 'known-tracks' ? {
+            knownTracks: { video: { name: 'video', codec: 'av01.0.08M.10', width: 1920, height: 1080 } },
+        } : undefined);
+        players.push(player);
+        const events: string[] = [];
+        player.on('catalog_received', () => events.push('catalog_received'));
+        player.on('catalog_updated', () => events.push('catalog_updated'));
+        const loading = player.load().then(() => null, (err: unknown) => err);
+        await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+        adapter._connectResolve?.();
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(adapter.subscribe).toHaveBeenCalledTimes(mode === 'known-tracks' ? 3 : 2);
+        expect(adapter.joiningFetch).toHaveBeenCalledTimes(1);
+        const retryId = mode === 'known-tracks' ? 5n : 3n;
+        expect(adapter.joiningFetch.mock.calls[0]![0].joiningRequestId).toBe(retryId);
+
+        completeFirst();
+        expect(await loading).toBe(outcome === 'rejects' ? error : null);
+        ackCatalog(adapter, retryId, 40n);
+        completeFetch(adapter, retryId + 2n);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received']);
+        adapter._triggerObject(200n, {
+            kind: 'data', trackAlias: varint(40), groupId: varint(10), subgroupId: varint(0),
+            objectId: varint(1), publisherPriority: 128, extensions: undefined,
+            payload: enc({ deltaUpdate: [{ op: 'add', tracks: [
+                { name: 'captions', packaging: 'loc', renderGroup: 1, isLive: true },
+            ] }] }),
+        } as MoqtObject);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(events).toEqual(['catalog_received', 'catalog_updated']);
+    });
+});
 
 describe('catalog bootstrap wiring — subscribe + join', () => {
     it('#2/#22: default auto on d16 → catalog subscribe LargestObject + relative join offset 0 referencing it, chosen atomically', async () => {
@@ -196,6 +808,36 @@ describe('catalog bootstrap wiring — subscribe + join', () => {
 });
 
 describe('catalog bootstrap wiring — convergence end-to-end', () => {
+    it.each([16, 18] as const)('draft %i: the converged catalog selects the requested view and decoder metadata', async (draft) => {
+        const adapter = createMockAdapter(draft);
+        const decoder = {
+            configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(),
+            onFrame: null, onError: null,
+        };
+        const { player, errors } = await loadPlayer(adapter, {
+            videoAltGroup: 0, createVideoDecoder: () => decoder,
+        });
+        try {
+            ackCatalog(adapter);
+            await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc({
+                ...CATALOG, tracks: [
+                    { ...CATALOG.tracks[0], altGroup: 7 },
+                    { ...CATALOG.tracks[0], name: 'portrait', altGroup: 0, codec: 'avc1.640028',
+                      width: 360, height: 640, initData: 'AQID' },
+                    CATALOG.tracks[1],
+                ],
+            }));
+            adapter._triggerMessage({ type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
+                endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
+            } as unknown as ControlMessage);
+            adapter._triggerStreamClosed(100n);
+            await flush();
+            expect(adapter.subscribe.mock.calls.map(call => new TextDecoder().decode(call[1]))).toEqual(['catalog', 'portrait', 'audio']);
+            expect(decoder.configure).toHaveBeenCalledWith(Uint8Array.of(1, 2, 3), 'avc1.640028', 360, 640);
+            expect(errors).toEqual([]);
+        } finally { await player.destroy(); }
+    });
+
     it('#4/#7: fetched head+delta then FETCH_OK+FIN → ONE catalog_received; live delta → catalog_updated', async () => {
         const adapter = createMockAdapter(16);
         const { events, errors } = await loadPlayer(adapter);
@@ -208,7 +850,7 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         expect(events).toEqual([]);                        // prefix incomplete
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(2n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(2n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(events).toEqual([]);                        // FETCH_OK alone ≠ complete
@@ -243,7 +885,7 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -272,17 +914,17 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         expect(events).toEqual(['catalog_received']);
     });
 
-    it('#17b: refusal WITHOUT a known largest → rung-2 legacy resubscribe (AbsoluteStart)', async () => {
+    it('refusal without a known largest waits, then times out to AbsoluteStart', async () => {
         const adapter = createMockAdapter(16);
         await loadPlayer(adapter);
         await flush();
-        // No SUBSCRIBE_OK largest exists → rung 1 is skipped by design and the
-        // refusal falls through to rung 2. (The rung-1 wire shape with a known
-        // largest is asserted in the F5/F8 test below.)
-        adapter._triggerMessage({
-            type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x10n),
-            retryInterval: varint(0n), errorReason: 'track not found',
-        } as unknown as ControlMessage);
+        await expireCatalogWait(() => {
+            adapter._triggerMessage({
+                type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x10n),
+                retryInterval: varint(0n), errorReason: 'track not found',
+            } as unknown as ControlMessage);
+            expect(adapter.unsubscribe).not.toHaveBeenCalled();
+        });
         await flush(); await flush();
         // Rung 2: unsubscribe the LargestObject sub, fresh AbsoluteStart{0,0}.
         expect(adapter.unsubscribe).toHaveBeenCalledTimes(1);
@@ -314,7 +956,7 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -329,7 +971,7 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush(); await flush();
@@ -375,7 +1017,7 @@ describe('catalog bootstrap wiring — convergence end-to-end', () => {
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -390,11 +1032,11 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
             parameters: new Map([[varint(0x09n), [{ group, object }]]]),  // MessageParam.LARGEST_OBJECT
-            trackExtensions: [],
+            trackExtensions: new Map(),
         } as unknown as ControlMessage);
     }
 
-    it('F5+F8a: a SUBSCRIBE_OK typed largest that beats the join continuation anchors rung 1', async () => {
+    it('a SUBSCRIBE_OK typed largest that beats the join continuation anchors rung 1', async () => {
         const adapter = createMockAdapter(16);
         // The joining fetch is refused; the largest arrived FIRST (even before
         // the join continuation) and must anchor the rung-1 standalone fetch.
@@ -431,10 +1073,10 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         const adapter = createMockAdapter(16);
         await loadPlayer(adapter);
         await flush();
-        adapter._triggerMessage({
+        await expireCatalogWait(() => adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x10n),
             retryInterval: varint(0n), errorReason: 'refused',
-        } as unknown as ControlMessage);
+        } as unknown as ControlMessage));
         await flush(); await flush();
         expect(adapter.subscribe).toHaveBeenCalledTimes(2);
         const resubOpts = adapter.subscribe.mock.calls[1]![2];
@@ -456,15 +1098,15 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         expect(adapter.joiningFetch).toHaveBeenCalledTimes(1);
     });
 
-    it('retriable DONE post-ready → staged recovery: candidate adopts atomically, active untouched until then', async () => {
+    it.each([undefined, '.catalog'])('catalog %s: retriable DONE stages recovery without changing the active catalog', async name => {
         const adapter = createMockAdapter(16);
-        const { events } = await loadPlayer(adapter);
+        const { events } = await loadPlayer(adapter, name === undefined ? {} : { catalogTrackName: name });
         await flush();
         ackCatalog(adapter);
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -484,6 +1126,7 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         const catalogSubs = adapter.subscribe.mock.calls.filter(
             (c: unknown[]) => (c[2] as { subscriptionFilter?: { type?: string } })?.subscriptionFilter?.type === 'LargestObject');
         expect(catalogSubs).toHaveLength(2);
+        expect(new TextDecoder().decode(catalogSubs[1]![1] as Uint8Array)).toBe(name ?? 'catalog');
         const candOpts = catalogSubs[1]![2];
         expect(candOpts.subscriptionFilter.type).toBe('LargestObject');
         expect(candOpts.terminalDelivery).toBe('drain');
@@ -497,7 +1140,7 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         // Candidate SUBSCRIBE_OK, prefix served, converges → ADOPTION.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc({
             version: 'draft-01',
@@ -508,7 +1151,7 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         }));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -526,7 +1169,7 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -541,13 +1184,13 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
             (c: unknown[]) => (c[2] as { subscriptionFilter?: { type?: string } })?.subscriptionFilter?.type === 'LargestObject').length;
         expect(candidateSubs()).toBe(2);                      // initial + candidate
 
-        // Candidate's join AND its rung-1 fetch both refused → ladder exhausts
-        // → candidate failure, NOT another resubscribe loop.
+        // Candidate's join is refused before SUBSCRIBE_OK. Its bounded wait
+        // expires into candidate failure, not another resubscribe loop.
         const candJoinId = BigInt(await adapter.joiningFetch.mock.results[1]!.value);
-        adapter._triggerMessage({
+        await expireCatalogWait(() => adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(candJoinId), errorCode: varint(0x10n),
             retryInterval: varint(0n), errorReason: 'refused',
-        } as unknown as ControlMessage);
+        } as unknown as ControlMessage));
         await flush(); await flush();
         expect(errors.length).toBeGreaterThan(0);             // degraded surfaced
         expect(candidateSubs()).toBe(2);                      // NO recursive candidate
@@ -576,7 +1219,7 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
     });
 });
 
-describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', () => {
+describe('catalog bootstrap wiring — staged-recovery races', () => {
     /** Bring a player to READY, then trigger retriable DONE + drain → candidate. */
     async function toCandidate(adapter: ReturnType<typeof createMockAdapter>) {
         const loaded = await loadPlayer(adapter);
@@ -585,7 +1228,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -601,6 +1244,97 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         return { ...loaded, candSubReqId, candFetchReqId };
     }
 
+    /**
+     * Positive clean-FIN evidence must come from an explicit peer terminal.
+     * `error === undefined` also describes our OWN reader cancellation and a
+     * generic read failure, so deriving completion from it lets a locally
+     * discarded stream settle a recovery transaction that was truncated.
+     *
+     * Diagnosis by Paul Gregoire (openmoq/moq-playa#7).
+     */
+    type RecoveryInternals = {
+        catalogSlots: {
+            catalogRecovery: {
+                coord: { onFetchStreamClosed(attempt: unknown, cleanFin: boolean): void };
+                parkedEvents: Map<bigint, DataStreamTerminal>;
+            } | null;
+        };
+    };
+
+    /** Replace the candidate coordinator's callback with a recording stub. */
+    function captureFetchCloses(player: unknown): Array<boolean> {
+        const recovery = (player as RecoveryInternals).catalogSlots.catalogRecovery;
+        if (recovery === null) throw new Error('no catalogRecovery transaction staged');
+        const seen: boolean[] = [];
+        const inner = recovery.coord.onFetchStreamClosed.bind(recovery.coord);
+        recovery.coord.onFetchStreamClosed = (attempt, cleanFin) => {
+            seen.push(cleanFin);
+            inner(attempt, cleanFin);
+        };
+        return seen;
+    }
+
+    for (const terminal of ['local-discard', 'error'] as const) {
+        it(`a ${terminal} of a recovery fetch stream is not clean completion`, async () => {
+            const adapter = createMockAdapter(16);
+            const { player, candFetchReqId } = await toCandidate(adapter);
+            const closes = captureFetchCloses(player);
+            await deliverFetchObject(adapter, candFetchReqId, 501n, 8n, 0n, enc(CATALOG));
+
+            adapter._triggerStreamClosed(501n, undefined, terminal);
+            await flush();
+
+            expect(closes).toEqual([false]);
+        });
+    }
+
+    it('a genuine peer FIN of a recovery fetch stream IS clean completion', async () => {
+        const adapter = createMockAdapter(16);
+        const { player, candFetchReqId } = await toCandidate(adapter);
+        const closes = captureFetchCloses(player);
+        await deliverFetchObject(adapter, candFetchReqId, 501n, 8n, 0n, enc(CATALOG));
+
+        adapter._triggerStreamClosed(501n, undefined, 'fin');
+        await flush();
+
+        expect(closes).toEqual([true]);
+    });
+
+    for (const terminal of ['local-discard', 'error'] as const) {
+        it(`a ${terminal} of a parked retired-alias stream records that exact kind`, async () => {
+            const adapter = createMockAdapter(16);
+            const { player } = await toCandidate(adapter);
+            adapter._triggerObject(701n, {
+                kind: 'data', trackAlias: varint(1n), groupId: varint(9n), subgroupId: varint(0n),
+                objectId: varint(0n), publisherPriority: 128, extensions: undefined,
+                payload: enc(CATALOG),
+            } as unknown as MoqtObject);
+
+            adapter._triggerStreamClosed(701n, undefined, terminal);
+            await flush();
+
+            // Recorded verbatim: not FIN, and not falsely attributed to the peer.
+            const events = (player as RecoveryInternals).catalogSlots.catalogRecovery?.parkedEvents;
+            expect(events?.get(701n)).toBe(terminal);
+        });
+    }
+
+    it('a genuine peer FIN of a parked retired-alias stream DOES record FIN evidence', async () => {
+        const adapter = createMockAdapter(16);
+        const { player } = await toCandidate(adapter);
+        adapter._triggerObject(700n, {
+            kind: 'data', trackAlias: varint(1n), groupId: varint(9n), subgroupId: varint(0n),
+            objectId: varint(0n), publisherPriority: 128, extensions: undefined,
+            payload: enc(CATALOG),
+        } as unknown as MoqtObject);
+
+        adapter._triggerStreamClosed(700n, undefined, 'fin');
+        await flush();
+
+        const events = (player as RecoveryInternals).catalogSlots.catalogRecovery?.parkedEvents;
+        expect(events?.get(700n)).toBe('fin');
+    });
+
     /** Complete the candidate's prefix → adoption. */
     async function adoptCandidate(
         adapter: ReturnType<typeof createMockAdapter>,
@@ -608,16 +1342,60 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
     ): Promise<void> {
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(alias),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
     }
+
+    it.each([true, false])('recovery fatal terminates playback only after adoption (adopted=%s)', async (adopted) => {
+        const adapter = createMockAdapter();
+        const { player, errors, candSubReqId, candFetchReqId } = await toCandidate(adapter);
+        try {
+            if (adopted) await adoptCandidate(adapter, candSubReqId, candFetchReqId, 9n);
+            player.play();
+            adapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: varint(candSubReqId),
+                statusCode: varint(1n), streamCount: varint(0n), errorReason: 'unauthorized',
+            } as ControlMessage);
+            expect(player.state).toBe(adopted ? 'error' : 'playing');
+            expect(errors).toEqual([expect.objectContaining({ severity: adopted ? 'fatal' : 'degraded' })]);
+        } finally { await player.destroy(); }
+    });
+
+    it('a ready recovery candidate cannot adopt after a pending media send fails', async () => {
+        const adapter = createMockAdapter();
+        const subscribe = adapter.subscribe.getMockImplementation()!;
+        let rejectMedia!: (reason: Error) => void;
+        adapter.subscribe.mockImplementation(async (ns: unknown, name: Uint8Array, opts?: { onRequestId?: (id: bigint) => void }) => {
+            const id = await subscribe(ns, name, opts);
+            if (new TextDecoder().decode(name) === 'video') await new Promise<void>((_, reject) => { rejectMedia = reject; });
+            return id;
+        });
+        const { player, events, errors, candSubReqId, candFetchReqId } = await toCandidate(adapter);
+        try {
+            await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
+            adapter._triggerMessage({ type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
+                endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
+            } as unknown as ControlMessage);
+            adapter._triggerStreamClosed(500n);
+            await flush();
+            rejectMedia(new Error('media send failed'));
+            await flush();
+            expect(player.state).toBe('error');
+            ackCatalog(adapter, candSubReqId, 9n);
+            await flush();
+            expect(events).toEqual(['catalog_received']);
+            expect(errors).toEqual([expect.objectContaining({ severity: 'fatal' })]);
+            expect((player as unknown as { catalogSlots: { catalogRecovery: unknown } }).catalogSlots.catalogRecovery).toBeNull();
+            expect(adapter.unsubscribe).toHaveBeenCalledWith(candSubReqId);
+            expect(adapter.close).not.toHaveBeenCalled();
+        } finally { await player.destroy(); }
+    });
 
     it('the ADOPTED coordinator stays live — post-adoption deltas update state; a further retriable DONE degrades (one per generation)', async () => {
         const adapter = createMockAdapter(16);
@@ -649,7 +1427,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         expect(errors.length).toBeGreaterThan(0);   // NOT silently inert
     });
 
-    it('F2/F6 (21i3b): retired-alias traffic racing the candidate SUBSCRIBE_OK parks and replays ONLY into the candidate', async () => {
+    it('retired-alias traffic racing the candidate SUBSCRIBE_OK parks and replays ONLY into the candidate', async () => {
         const adapter = createMockAdapter(16);
         const { events, candSubReqId, candFetchReqId } = await toCandidate(adapter);
         // The publisher REUSES the retired alias (1n): its first stream lands
@@ -668,7 +1446,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         // replays into the CANDIDATE, which reaches readiness → adoption.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(1n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush(); await flush();
         // (The candidate's fetch is still open; the replayed independent at a
@@ -713,7 +1491,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -767,7 +1545,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -775,7 +1553,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         // SUBSCRIBE_OK binds → adoption fires now.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(events).toEqual(['catalog_received', 'catalog_updated']);
@@ -786,7 +1564,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         const { events, errors, candSubReqId, candFetchReqId } = await toCandidate(adapter);
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         // The candidate's subscription dies retriably and drains BEFORE its
         // prefix completes.
@@ -802,7 +1580,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -817,7 +1595,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         player.on('catalog_updated', (e) => catalogs.push(e.catalog.tracks.map((t: { name: string }) => t.name)));
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         // LATE traffic on the retired alias (1n): a NEWER-group independent
@@ -840,7 +1618,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -887,7 +1665,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
                     if (td.decode(name) === 'video') {
                         adapter._triggerMessage({
                             type: 'SUBSCRIBE_OK', requestId: varint(id), trackAlias: varint(77n),
-                            parameters: new Map(), trackExtensions: [],
+                            parameters: new Map(), trackExtensions: new Map(),
                         } as unknown as ControlMessage);
                     }
                 },
@@ -900,7 +1678,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush(); await flush();
@@ -928,7 +1706,7 @@ describe('catalog bootstrap wiring — staged-recovery races (F1/F2/F4/F5/F6)', 
         await deliverFetchObject(adapter, 51n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(51n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush(); await flush();
@@ -952,7 +1730,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -971,7 +1749,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
     function bindCandidate(adapter: ReturnType<typeof createMockAdapter>, candSubReqId: bigint, alias: bigint): void {
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(alias),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
     }
 
@@ -979,7 +1757,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -1080,13 +1858,13 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
         expect(events).toEqual(['catalog_received']);
 
-        adapter._triggerMessage({ type: 'GOAWAY', newSessionUri: '' } as unknown as ControlMessage);
+        adapter._triggerGoawayNotice({ scope: 'session', newSessionUri: '' });
         await flush();
         // LATE catalog data on the GOAWAY'd session: quarantined, not applied
         // — regardless of how the in-flight migration ends.
@@ -1105,12 +1883,12 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await flush();
         ackCatalog(adapter);
         adapter._triggerDataStream(400n, { type: 'subgroup', header: { trackAlias: varint(5n), groupId: varint(0n), subgroupId: varint(0n), publisherPriority: 128 } } as unknown as DataStreamHeader);
-        const internals = player as unknown as { connection: unknown; subgroupStreamAliases: Map<bigint, bigint> };
-        expect(internals.subgroupStreamAliases.get(400n)).toBe(5n);
+        const internals = player as unknown as { connection: unknown; subgroupStreams: Map<bigint, { connection: unknown; trackAlias: bigint; groupId: bigint }> };
         const current = internals.connection;
+        expect(internals.subgroupStreams.get(400n)).toEqual({ connection: current, trackAlias: 5n, groupId: 0n });
         internals.connection = { draftVersion: 16 };
         adapter._triggerDataStream(400n, { type: 'subgroup', header: { trackAlias: varint(9n), groupId: varint(0n), subgroupId: varint(0n), publisherPriority: 128 } } as unknown as DataStreamHeader);
-        expect(internals.subgroupStreamAliases.get(400n)).toBe(5n);   // NOT overwritten
+        expect(internals.subgroupStreams.get(400n)).toEqual({ connection: current, trackAlias: 5n, groupId: 0n });   // NOT overwritten
         internals.connection = current;
     });
 
@@ -1143,7 +1921,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
                     if (td.decode(name) === 'catalog') {
                         adapter._triggerMessage({
                             type: 'SUBSCRIBE_OK', requestId: varint(id), trackAlias: varint(33n),
-                            parameters: new Map(), trackExtensions: [],
+                            parameters: new Map(), trackExtensions: new Map(),
                         } as unknown as ControlMessage);
                     }
                 },
@@ -1176,7 +1954,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
                         if (videoSubs === 2) {          // the RESUBSCRIBE
                             adapter._triggerMessage({
                                 type: 'SUBSCRIBE_OK', requestId: varint(id), trackAlias: varint(88n),
-                                parameters: new Map(), trackExtensions: [],
+                                parameters: new Map(), trackExtensions: new Map(),
                             } as unknown as ControlMessage);
                         }
                     }
@@ -1190,7 +1968,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush(); await flush();
@@ -1223,7 +2001,7 @@ describe('catalog bootstrap wiring — candidate adoption and ownership tombston
         await deliverFetchObject(adapter, 51n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(51n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush(); await flush();
@@ -1261,7 +2039,7 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1303,7 +2081,7 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1318,12 +2096,12 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
         const candFetchReqId = BigInt(await adapter.joiningFetch.mock.results[1]!.value);
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -1390,20 +2168,24 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
         const m = player.migrate(second as unknown as MoqtConnection);
         await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
         second._connectResolve?.();
-        await m;
+        // The candidate issues its OWN catalog subscribe once connect resolves;
+        // nothing can answer it before it has been sent.
+        await vi.waitFor(() => expect(second.subscribe).toHaveBeenCalled());
 
         // The NEW session's catalog binds the SAME alias (1n) the old one used.
         second._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(second, 3n, 100n, 5n, 0n, enc(CATALOG));
         second._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         second._triggerStreamClosed(100n);
         await flush(); await flush();
+        await acceptCandidateMedia(second);
+        await m;
         const afterMigration = [...events];
         expect(afterMigration).toContain('catalog_received');
 
@@ -1456,7 +2238,7 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
             await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
             adapter._triggerMessage({
                 type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-                endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+                endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
             } as unknown as ControlMessage);
             adapter._triggerStreamClosed(100n);
             await flush();
@@ -1507,7 +2289,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1527,7 +2309,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         for (const reqId of [5n, 7n]) {
             adapter._triggerMessage({
                 type: 'SUBSCRIBE_OK', requestId: varint(reqId), trackAlias: varint(reqId),
-                parameters: new Map(), trackExtensions: [],
+                parameters: new Map(), trackExtensions: new Map(),
             } as unknown as ControlMessage);
         }
     }
@@ -1538,7 +2320,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         ackMedia(adapter);                              // media OKs answered
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         const pending = (player as unknown as { pendingObjectsByAlias: Map<bigint, unknown[]> }).pendingObjectsByAlias;
@@ -1635,7 +2417,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         // Candidate SUBSCRIBE_OK + first independent → atomic adoption.
         a1._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candReqId), trackAlias: varint(2n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         a1._triggerObject(200n, {
             kind: 'data', trackAlias: varint(2n), groupId: varint(3n), subgroupId: varint(0n),
@@ -1657,7 +2439,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         expect(r2.errors.some((e) => (e as { severity?: string }).severity === 'fatal')).toBe(true);
     });
 
-    it('a candidate catalog drain completing BEFORE commit is replayed after the staged events — never lost', async () => {
+    it('a candidate catalog drain completing BEFORE adoption retires its ended route', async () => {
         const adapter = createMockAdapter(16);
         const { player, events } = await loadPlayer(adapter);
         await flush();
@@ -1665,7 +2447,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1674,7 +2456,19 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         const second = createMockAdapter(16);
         let releaseSub: ((id: bigint) => void) | null = null;
         let candOpts: { onDrained?: (id: bigint) => void } | undefined;
-        second.subscribe = vi.fn((_ns: unknown, _name: unknown, options?: { onRequestId?: (id: bigint) => void }) => {
+        // The CATALOG subscribe is held so pre-adoption events are observable;
+        // the media subscribes that follow it are answered normally, because a
+        // graceful handover is adopted only once its required tracks are
+        // accepted and there is nothing to hold about them here.
+        let nextMediaId = 31n;
+        const mediaIds: bigint[] = [];
+        second.subscribe = vi.fn((_ns: unknown, name: unknown, options?: { onRequestId?: (id: bigint) => void }) => {
+            if (new TextDecoder().decode(name as Uint8Array) !== 'catalog') {
+                const id = nextMediaId; nextMediaId += 2n;
+                mediaIds.push(id);
+                options?.onRequestId?.(id);
+                return Promise.resolve(varint(id));
+            }
             candOpts = options as never;
             return new Promise((resolve) => { releaseSub = (id) => { options?.onRequestId?.(id); resolve(varint(id)); }; });
         });
@@ -1683,23 +2477,34 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         second._connectResolve?.();
         await vi.waitFor(() => expect(second.subscribe).toHaveBeenCalled());
 
-        // PRE-COMMIT: the candidate catalog gets OK + ended DONE (staged) and
-        // its drain COMPLETES (the buffered event under test).
+        // PRE-ADOPTION: the candidate's catalog is accepted and DELIVERED (its
+        // retrieval has to converge before the old session is retired), then
+        // its feed ENDS and its drain completes — all while it is still only a
+        // candidate, acting on its own retrieval rather than on live playback.
+        releaseSub!(21n);
+        await flush();
         second._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(21n), trackAlias: varint(1n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
+        second._triggerObject(300n, {
+            kind: 'data', trackAlias: varint(1n), groupId: varint(0n), subgroupId: varint(0n),
+            objectId: varint(0n), publisherPriority: 128, extensions: undefined, payload: enc(CATALOG),
+        } as unknown as MoqtObject);
+        await flush();
         second._triggerMessage({
             type: 'PUBLISH_DONE', requestId: varint(21n), statusCode: varint(0x2n),
             streamCount: varint(0n), errorReason: 'ended',
         } as unknown as ControlMessage);
         candOpts!.onDrained!(21n);
-        releaseSub!(21n);
+        await flush();
+        await acceptCandidateMedia(second, mediaIds.map((requestId, i) => ({ requestId, trackAlias: 40n + BigInt(i) })));
         await m;
         await flush();
-        // The buffered drain replayed post-commit: an ENDED feed's route is
-        // retired — a late object on the new session's catalog alias is inert.
-        expect((player as unknown as { catalogTrackAlias: bigint | null }).catalogTrackAlias).toBeNull();
+        // The drain was its own retrieval's: an ENDED feed's route is retired,
+        // and adoption carries that holder across — so a late object on the
+        // adopted catalog alias is inert.
+        expect((player as unknown as { catalogSlots: { catalogTrackAlias: bigint | null } }).catalogSlots.catalogTrackAlias).toBeNull();
         const before = [...events];
         second._triggerObject(300n, {
             kind: 'data', trackAlias: varint(1n), groupId: varint(9n), subgroupId: varint(0n),
@@ -1727,18 +2532,18 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(events).toEqual(['catalog_received', 'catalog_updated']);   // adopted for content
         // …but the DEAD alias is not routable.
-        expect((player as unknown as { catalogTrackAlias: bigint | null }).catalogTrackAlias).toBeNull();
+        expect((player as unknown as { catalogSlots: { catalogTrackAlias: bigint | null } }).catalogSlots.catalogTrackAlias).toBeNull();
         adapter._triggerObject(800n, {
             kind: 'data', trackAlias: varint(9n), groupId: varint(12n), subgroupId: varint(0n),
             objectId: varint(0n), publisherPriority: 128, extensions: undefined, payload: rogue(),
@@ -1755,7 +2560,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1792,7 +2597,7 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1801,24 +2606,28 @@ describe('catalog bootstrap wiring — staged recovery adoption and alias quaran
         const m = player.migrate(second as unknown as MoqtConnection);
         await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
         second._connectResolve?.();
-        await m;
+        await vi.waitFor(() => expect(second.subscribe).toHaveBeenCalled());
         // New session: catalog on a DIFFERENT alias; the OLD catalog alias
-        // (1n) is reused for the VIDEO media track.
+        // (1n) is reused for the VIDEO media track. All of it is delivered
+        // BEFORE adoption, because a graceful handover waits for the
+        // replacement's catalog and media to be usable.
         second._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(40n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(second, 3n, 100n, 5n, 0n, enc(CATALOG));
         second._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         second._triggerStreamClosed(100n);
         await flush(); await flush();
         second._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(5n), trackAlias: varint(1n),   // video ← old catalog alias
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
+        await acceptCandidateMedia(second, [{ requestId: 7n, trackAlias: 70n }]);
+        await m;
         await flush();
         const sm = (player as unknown as { subscriptionManager: { getMediaType(a: bigint): unknown; routeObject: (...a: unknown[]) => unknown } }).subscriptionManager;
         expect(sm.getMediaType(1n)).toBe('video');
@@ -1854,7 +2663,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -1862,7 +2671,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         for (const reqId of [5n, 7n]) {
             adapter._triggerMessage({
                 type: 'SUBSCRIBE_OK', requestId: varint(reqId), trackAlias: varint(reqId),
-                parameters: new Map(), trackExtensions: [],
+                parameters: new Map(), trackExtensions: new Map(),
             } as unknown as ControlMessage);
         }
         await flush();
@@ -1894,7 +2703,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         // A resolves to a DIFFERENT alias (60): entry still owned by B.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(resubA), trackAlias: varint(60n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(pending.get(50n)).toHaveLength(1);
@@ -1902,7 +2711,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         // later unrelated request that gets alias 50 must never inherit it.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(resubB), trackAlias: varint(61n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(pending.get(50n)).toBeUndefined();
@@ -1989,7 +2798,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         // The candidate's own subscription reports GOING_AWAY.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerMessage({
             type: 'PUBLISH_DONE', requestId: varint(candSubReqId), statusCode: varint(0x4n),   // GOING_AWAY
@@ -2001,7 +2810,7 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -2022,14 +2831,14 @@ describe('catalog bootstrap wiring — parked replay binding and candidate fetch
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
         for (const reqId of [5n, 7n]) {
             adapter._triggerMessage({
                 type: 'SUBSCRIBE_OK', requestId: varint(reqId), trackAlias: varint(reqId),
-                parameters: new Map(), trackExtensions: [],
+                parameters: new Map(), trackExtensions: new Map(),
             } as unknown as ControlMessage);
         }
         await flush();
@@ -2063,7 +2872,7 @@ describe('catalog bootstrap wiring — parked replay binding and candidate fetch
         // A binds alias 50: B's parked data must NOT replay into A's track.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(resubA), trackAlias: varint(50n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(routeSpy).not.toHaveBeenCalled();
@@ -2131,7 +2940,7 @@ describe('catalog bootstrap wiring — parked replay binding and candidate fetch
         // the transaction must fail (not hang forever), active retained.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candReqId), trackAlias: varint(2n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerMessage({
             type: 'PUBLISH_DONE', requestId: varint(candReqId), statusCode: varint(0x2n),
@@ -2260,17 +3069,23 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         const m = player.migrate(second as unknown as MoqtConnection);
         await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
         second._connectResolve?.();
-        await m;
-        // New session's catalog loads…
+        await vi.waitFor(() => expect(second.subscribe).toHaveBeenCalled());
+        // New session's catalog loads… before adoption, which now waits for it.
         second._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         second._triggerObject(100n, {
             kind: 'data', trackAlias: varint(1n), groupId: varint(0n), subgroupId: varint(0n),
             objectId: varint(0n), publisherPriority: 128, extensions: undefined, payload: enc(CATALOG),
         } as unknown as MoqtObject);
         await flush();
+        // Legacy 'subscribe' mode issues no joining FETCH, so the candidate's
+        // media requests are 3 and 5.
+        await acceptCandidateMedia(second, [
+            { requestId: 3n, trackAlias: 30n }, { requestId: 5n, trackAlias: 50n },
+        ]);
+        await m;
         // …and a NEW-session drain must not act on the OLD retriable record:
         // no spurious recovery subscribe.
         const before = second.subscribe.mock.calls.length;
@@ -2283,12 +3098,12 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         const adapter = createMockAdapter(16);
         const { player } = await loadPlayer(adapter);
         await flush();
-        // The joining fetch is REFUSED with no known largest BEFORE the
-        // catalog SUBSCRIBE_OK → rung 2 unsubscribes the pre-OK request 1.
-        adapter._triggerMessage({
+        // Refusal before SUBSCRIBE_OK retains the request until the bounded
+        // wait expires; rung 2 then settles that pre-OK ownership.
+        await expireCatalogWait(() => adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x1n),
             retryInterval: varint(0n), errorReason: 'joining fetch not supported',
-        } as unknown as ControlMessage);
+        } as unknown as ControlMessage));
         await flush(); await flush();
         const binds = (player as unknown as { pendingAliasBinds: Set<bigint> }).pendingAliasBinds;
         expect(binds.has(1n)).toBe(false);   // dead request settled, not leaked
@@ -2302,7 +3117,7 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2319,7 +3134,7 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         // future parking); the MEDIA subscribes are still awaiting their OKs.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         // 300 tiny media pre-roll objects across three aliases — over the
@@ -2338,7 +3153,7 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -2384,7 +3199,7 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2402,7 +3217,7 @@ describe('catalog bootstrap wiring — legacy terminal deferral and owner-scoped
         // through the MEDIA branch — which must consume the record too.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(5n), trackAlias: varint(66n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(internals.pendingStreamEvents.size).toBe(0);
@@ -2428,7 +3243,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
             parameters: new Map([[varint(0x09n), [{ group: 10n, object: 0n }]]]),  // LARGEST_OBJECT
-            trackExtensions: [],
+            trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         expect(adapter.fetchCancel).not.toHaveBeenCalled();   // join NOT superseded
@@ -2437,7 +3252,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         await deliverFetchObject(adapter, 3n, 100n, 10n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(10n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(10n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2463,7 +3278,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         adapter._triggerStreamClosed(300n);
         await flush();
         // Spy the coordinator's delivery ORDER through the replay.
-        const coord = (player as unknown as { catalogBootstrapCoord: { onLiveCatalogObject: (...a: never[]) => void; onLiveStreamEvent: (...a: never[]) => void } }).catalogBootstrapCoord;
+        const coord = (player as unknown as { catalogSlots: { catalogBootstrapCoord: { onLiveCatalogObject: (...a: never[]) => void; onLiveStreamEvent: (...a: never[]) => void } } }).catalogSlots.catalogBootstrapCoord;
         const sequence: string[] = [];
         vi.spyOn(coord, 'onLiveCatalogObject').mockImplementation(() => { sequence.push('obj'); });
         vi.spyOn(coord, 'onLiveStreamEvent').mockImplementation(((_sid: bigint, kind: string) => { sequence.push(kind); }) as never);
@@ -2480,7 +3295,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2496,7 +3311,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         // The candidate binds — from here, parked data is MEDIA-owned only.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         // 65 media pre-roll objects, each on its OWN stream — and each stream
@@ -2515,7 +3330,7 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -2532,13 +3347,9 @@ describe('catalog bootstrap wiring — anchor-before-replay and lifecycle owners
         });
         const { player, events } = await loadPlayer(adapter);
         await flush(); await flush();
-        const internals = player as unknown as {
-            quarantinedFetchRequests: Set<bigint>;
-            bootstrapFetchStreams: Map<bigint, unknown>;
-            droppedFetchStreams: Set<bigint>;
-        };
+        const internals = player as unknown as { quarantinedFetchRequests: Set<bigint>; droppedFetchStreams: Set<bigint>; catalogSlots: { bootstrapFetchStreams: Map<bigint, unknown> } };
         expect(internals.quarantinedFetchRequests.has(3n)).toBe(true);
-        expect(internals.bootstrapFetchStreams.size).toBe(0);
+        expect(internals.catalogSlots.bootstrapFetchStreams.size).toBe(0);
         expect(internals.droppedFetchStreams.has(100n)).toBe(true);
         // A late object on the observed stream is swallowed — never applied.
         adapter._triggerObject(100n, {
@@ -2572,12 +3383,9 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         // A's AMBIGUOUS send rejection settles LATE — it must retire only A.
         rejectJoin!(new Error('request stream write failed'));
         await flush(); await flush();
-        const internals = player as unknown as {
-            quarantinedFetchRequests: Set<bigint>;
-            bootstrapFetch: { reqId: bigint } | null;
-        };
+        const internals = player as unknown as { quarantinedFetchRequests: Set<bigint>; catalogSlots: { bootstrapFetch: { reqId: bigint } | null } };
         expect(internals.quarantinedFetchRequests.has(bReqId)).toBe(false);
-        expect(internals.bootstrapFetch?.reqId).toBe(bReqId);   // B still owned
+        expect(internals.catalogSlots.bootstrapFetch?.reqId).toBe(bReqId);   // B still owned
         // B completes: cf01 independent history → readiness.
         await deliverFetchObject(adapter, bReqId, 200n, 0n, 0n, enc({
             version: 1, streamingFormat: 1, streamingFormatVersion: '0.2', supportsDeltaUpdates: true,
@@ -2586,7 +3394,7 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         }));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(bReqId), endOfTrack: 0,
-            endLocation: { group: varint(0n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(0n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(200n);
         await flush();
@@ -2601,7 +3409,7 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2641,12 +3449,12 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         // Candidate still adoptable.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -2662,7 +3470,7 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2670,9 +3478,31 @@ describe('catalog bootstrap wiring — attempt identity and lifecycle evidence s
         const m = player.migrate(second as unknown as MoqtConnection);
         await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
         second._connectResolve?.();
+        await vi.waitFor(() => expect(second.subscribe).toHaveBeenCalled());
+        // The replacement's own retrieval converges first — a graceful handover
+        // is adopted only once it is usable.
+        second._triggerMessage({
+            type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
+            parameters: new Map(), trackExtensions: new Map(),
+        } as unknown as ControlMessage);
+        await deliverFetchObject(second, 3n, 101n, 5n, 0n, enc(CATALOG));
+        second._triggerMessage({
+            type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
+        } as unknown as ControlMessage);
+        second._triggerStreamClosed(101n);
+        await flush(); await flush();
+        // Aliases well clear of the 70n this test parks on, so the object it
+        // parks cannot be routed as media instead.
+        await acceptCandidateMedia(second, [
+            { requestId: 5n, trackAlias: 500n }, { requestId: 7n, trackAlias: 700n },
+        ]);
         await m;
-        // The NEW session parks an object on stream 910 (its catalog subscribe
-        // is still awaiting SUBSCRIBE_OK — a plausible owner exists).
+        // Parking requires a plausible owner: some request on the delivering
+        // session still awaiting its SUBSCRIBE_OK. The adopted session's own
+        // requests are all answered, so this stands in for one that is not.
+        (player as unknown as { pendingAliasBinds: Set<bigint> }).pendingAliasBinds.add(909n);
+        // The NEW session parks an object on stream 910.
         second._triggerObject(910n, {
             kind: 'data', trackAlias: varint(70n), groupId: varint(0n), subgroupId: varint(0n),
             objectId: varint(0n), publisherPriority: 128, extensions: undefined, payload: new Uint8Array(1),
@@ -2723,7 +3553,7 @@ describe('catalog bootstrap wiring — unified lifecycle budget and explicit ove
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2810,7 +3640,7 @@ describe('catalog bootstrap wiring — unified lifecycle budget and explicit ove
             adapter._triggerMessage({
                 type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
                 parameters: new Map([[varint(0x09n), [{ group: 5n, object: 1n }]]]),
-                trackExtensions: [],
+                trackExtensions: new Map(),
             } as unknown as ControlMessage);
             await flush();
             // The join AND the rung-1 emulation are refused → rung 2.
@@ -2830,7 +3660,7 @@ describe('catalog bootstrap wiring — unified lifecycle budget and explicit ove
             const rung2ReqId = BigInt(await adapter.subscribe.mock.results[adapter.subscribe.mock.results.length - 1]!.value);
             adapter._triggerMessage({
                 type: 'SUBSCRIBE_OK', requestId: varint(rung2ReqId), trackAlias: varint(2n),
-                parameters: new Map(), trackExtensions: [],
+                parameters: new Map(), trackExtensions: new Map(),
             } as unknown as ControlMessage);
             adapter._triggerObject(400n, {
                 kind: 'data', trackAlias: varint(2n), groupId: varint(2n), subgroupId: varint(0n),
@@ -2920,7 +3750,7 @@ describe('catalog bootstrap wiring — main-bootstrap fail-closed budgets', () =
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(100n);
         await flush();
@@ -2937,7 +3767,7 @@ describe('catalog bootstrap wiring — main-bootstrap fail-closed budgets', () =
         // media is NOT catalog-owned.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         await flush();
         // 257 media pre-roll objects on ONE unresolved alias overflow the
@@ -2954,7 +3784,7 @@ describe('catalog bootstrap wiring — main-bootstrap fail-closed budgets', () =
         await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(500n);
         await flush(); await flush();
@@ -2999,12 +3829,12 @@ describe('catalog bootstrap wiring — final-rung overflow terminals', () => {
         expect(errors.some((e) => (e as { severity?: string }).severity === 'fatal')).toBe(true);
         expect(events).toEqual([]);                        // NOTHING accepted
         // Cleanup is complete: dead request, no binds, no revival.
-        const internals = player as unknown as { catalogRequestId: bigint | null; pendingAliasBinds: Set<bigint> };
-        expect(internals.catalogRequestId).toBeNull();
+        const internals = player as unknown as { pendingAliasBinds: Set<bigint>; catalogSlots: { catalogRequestId: bigint | null } };
+        expect(internals.catalogSlots.catalogRequestId).toBeNull();
         expect(internals.pendingAliasBinds.size).toBe(0);
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(rung2ReqId), trackAlias: varint(2n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerObject(9000n, {
             kind: 'data', trackAlias: varint(2n), groupId: varint(9n), subgroupId: varint(0n),
@@ -3027,8 +3857,8 @@ describe('catalog bootstrap wiring — final-rung overflow terminals', () => {
             await flush();
             expect(errors.some((e) => (e as { severity?: string }).severity === 'fatal')).toBe(true);
             expect(events).toEqual([]);
-            const internals = player as unknown as { catalogRequestId: bigint | null; pendingAliasBinds: Set<bigint> };
-            expect(internals.catalogRequestId).toBeNull();
+            const internals = player as unknown as { pendingAliasBinds: Set<bigint>; catalogSlots: { catalogRequestId: bigint | null } };
+            expect(internals.catalogSlots.catalogRequestId).toBeNull();
             expect(internals.pendingAliasBinds.size).toBe(0);
             // A late SUBSCRIBE_OK + object must not revive the retrieval.
             ackCatalog(adapter);
@@ -3084,7 +3914,7 @@ describe('catalog bootstrap wiring — exception-safe terminal cleanup', () => {
             pendingObjectsByAlias: Map<bigint, unknown[]>;
             pendingStreamEvents: Map<unknown, Map<bigint, unknown>>;
         };
-        expect(internals.catalogRequestId).toBeNull();
+        expect(internals.catalogSlots.catalogRequestId).toBeNull();
         expect(internals.pendingAliasBinds.size).toBe(0);
         expect(internals.pendingObjectsByAlias.get(1n)).toBeUndefined();   // txn-owned objects reclaimed
         expect(internals.pendingStreamEvents.get(adapter) ?? new Map()).toEqual(new Map());
@@ -3094,7 +3924,7 @@ describe('catalog bootstrap wiring — exception-safe terminal cleanup', () => {
         // Late SUBSCRIBE_OK + data are inert.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(rung2ReqId), trackAlias: varint(2n),
-            parameters: new Map(), trackExtensions: [],
+            parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerObject(9500n, {
             kind: 'data', trackAlias: varint(2n), groupId: varint(9n), subgroupId: varint(0n),
@@ -3155,6 +3985,20 @@ describe('catalog bootstrap wiring — exception-safe terminal cleanup', () => {
 });
 
 describe('catalog bootstrap wiring — strict mode and draft boundaries', () => {
+    it('strict mode refuses an early join failure without waiting for SUBSCRIBE_OK', async () => {
+        const adapter = createMockAdapter(18);
+        const { events, errors } = await loadPlayer(adapter, { catalogBootstrap: 'strict' });
+        adapter._triggerMessage({
+            type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x1n),
+            retryInterval: varint(0n), errorReason: 'joining fetch not supported',
+        } as unknown as ControlMessage);
+        await flush();
+        expect(errors.some((e) => (e as { severity?: string }).severity === 'fatal')).toBe(true);
+        expect(adapter.fetch).not.toHaveBeenCalled();
+        expect(adapter.subscribe).toHaveBeenCalledTimes(1);
+        expect(events).toEqual([]);
+    });
+
     it('STRICT standards mode never falls off the joining path — a refused join is FATAL, no emulation, no resubscribe', async () => {
         const adapter = createMockAdapter(16);
         const { events, errors } = await loadPlayer(adapter, { catalogBootstrap: 'strict' });
@@ -3163,7 +4007,7 @@ describe('catalog bootstrap wiring — strict mode and draft boundaries', () => 
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
             parameters: new Map([[varint(0x09n), [{ group: 5n, object: 1n }]]]),
-            trackExtensions: [],
+            trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x1n),
@@ -3209,7 +4053,7 @@ describe('catalog bootstrap wiring — strict mode and draft boundaries', () => 
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
             parameters: new Map([[varint(0x09n), [{ group: big, object: 3n }]]]),
-            trackExtensions: [],
+            trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x1n),
@@ -3227,13 +4071,14 @@ describe('catalog bootstrap wiring — strict mode and draft boundaries', () => 
 
 describe('catalog bootstrap wiring — MSF-01 fallback conformance', () => {
     /** Refuse the join (largest KNOWN) so rung-1 emulation serves the prefix. */
-    async function viaEmulation(adapter: ReturnType<typeof createMockAdapter>, payload: Uint8Array) {
-        const loaded = await loadPlayer(adapter);
+    async function viaEmulation(adapter: ReturnType<typeof createMockAdapter>, payload: Uint8Array,
+        cfg?: Partial<MoqtPlayerConfig>) {
+        const loaded = await loadPlayer(adapter, cfg);
         await flush();
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(1n), trackAlias: varint(1n),
             parameters: new Map([[varint(0x09n), [{ group: 5n, object: 1n }]]]),
-            trackExtensions: [],
+            trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerMessage({
             type: 'REQUEST_ERROR', requestId: varint(3n), errorCode: varint(0x1n),
@@ -3244,7 +4089,7 @@ describe('catalog bootstrap wiring — MSF-01 fallback conformance', () => {
         await deliverFetchObject(adapter, emuReqId, 200n, 5n, 0n, payload);
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(emuReqId), endOfTrack: 0,
-            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: [],
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
         adapter._triggerStreamClosed(200n);
         await flush();
@@ -3258,10 +4103,178 @@ describe('catalog bootstrap wiring — MSF-01 fallback conformance', () => {
         expect(errors.some((e) => (e as { severity?: string }).severity === 'fatal')).toBe(true);
     });
 
-    it('an MSF-00 catalog through the SAME fallback path is accepted — no joining MUST exists for it', async () => {
+    it.each([undefined, '.catalog'])('catalog %s: accepts MSF-00 through fallback on the same track', async name => {
         const adapter = createMockAdapter(16);
-        const { events, errors } = await viaEmulation(adapter, enc({ ...CATALOG, version: 1 }));
+        const { events, errors, player } = await viaEmulation(adapter, enc({ ...CATALOG, version: 1 }),
+            name === undefined ? {} : { catalogTrackName: name });
         expect(events).toEqual(['catalog_received']);
         expect(errors).toEqual([]);
+        expect(new TextDecoder().decode(adapter.fetch.mock.calls[0]![1] as Uint8Array)).toBe(name ?? 'catalog');
+        await player.destroy();
+    });
+});
+
+/**
+ * A parked fetch stream's record must carry HOW the stream ended, not merely
+ * that it did — otherwise claiming it at registration converts every terminal
+ * into positive completion evidence. Registration is pre-send and synchronous,
+ * so an unowned request is a DEFENSIVE fallback rather than a race the current
+ * code produces; hence the artificial request id below.
+ *
+ * Diagnosis by Paul Gregoire (openmoq/moq-playa#7).
+ */
+describe('catalog bootstrap wiring — a pre-registration terminal is not completion', () => {
+    type PendingInternals = {
+        // Session-level: parked streams are not owned by one catalog retrieval.
+        pendingFetchStreams: Map<bigint, { requestId: bigint; terminal?: DataStreamTerminal }>;
+        catalogSlots: { catalogBootstrapCoord?: { onFetchStreamClosed(attempt: unknown, cleanFin: boolean): void } };
+        // The holder travels with the operation, so it is the first argument.
+        registerBootstrapFetch(
+            slots: unknown, conn: unknown, reqId: bigint, attempt: number, gen: number,
+        ): void;
+        bootstrapGeneration: number;
+    };
+
+    for (const [terminal, clean] of [
+        ['fin', true], ['reset', false], ['local-discard', false], ['error', false],
+    ] as const) {
+        it(`a ${terminal} before registration is replayed as cleanFin=${clean}`, async () => {
+            const adapter = createMockAdapter(16);
+            const { player } = await loadPlayer(adapter);
+            await flush();
+            ackCatalog(adapter);
+            const internals = player as unknown as PendingInternals;
+
+            // A stream for a request NOT yet registered — it parks.
+            const unownedReqId = 777n;
+            await deliverFetchObject(adapter, unownedReqId, 900n, 5n, 0n, enc(CATALOG));
+            expect(internals.pendingFetchStreams.has(900n)).toBe(true);
+
+            adapter._triggerStreamClosed(900n, terminal === 'reset' ? 0x2a : undefined, terminal);
+            await flush();
+
+            const coord = internals.catalogSlots.catalogBootstrapCoord!;
+            const closes: boolean[] = [];
+            const inner = coord.onFetchStreamClosed.bind(coord);
+            coord.onFetchStreamClosed = (attempt, cleanFin) => { closes.push(cleanFin); inner(attempt, cleanFin); };
+
+            // Registration now claims the parked stream and replays its terminal.
+            internals.registerBootstrapFetch(internals.catalogSlots, adapter, unownedReqId, 1, internals.bootstrapGeneration);
+            await flush();
+
+            expect(closes).toEqual([clean]);
+        });
+    }
+});
+
+/**
+ * The bootstrap and live-catalog coordinators also derive positive completion
+ * from the close callback. An absent error code describes three different
+ * outcomes — peer FIN, our own reader cancellation, and a generic read
+ * failure — so only an explicit terminal kind is evidence of a peer FIN.
+ *
+ * Diagnosis by Paul Gregoire (openmoq/moq-playa#7).
+ */
+describe('catalog bootstrap wiring — terminal evidence requires a peer FIN', () => {
+    type BootstrapInternals = {
+        catalogSlots: {
+            catalogBootstrapCoord?: { onFetchStreamClosed(attempt: unknown, cleanFin: boolean): void };
+            catalogLiveStreams: Map<bigint, {
+                coord: { onLiveStreamEvent(sid: bigint, kind: 'header' | DataStreamTerminal): void };
+            }>;
+        };
+    };
+
+    /** Stage a real bootstrap fetch stream and record its completion verdict. */
+    async function bootstrapFetchInFlight(adapter: ReturnType<typeof createMockAdapter>) {
+        const { player } = await loadPlayer(adapter);
+        await flush();
+        ackCatalog(adapter);
+        await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
+        const coord = (player as unknown as BootstrapInternals).catalogSlots.catalogBootstrapCoord;
+        if (coord === undefined) throw new Error('no bootstrap coordinator staged');
+        const closes: boolean[] = [];
+        const inner = coord.onFetchStreamClosed.bind(coord);
+        coord.onFetchStreamClosed = (attempt, cleanFin) => {
+            closes.push(cleanFin);
+            inner(attempt, cleanFin);
+        };
+        return { player, closes };
+    }
+
+    for (const terminal of ['local-discard', 'error'] as const) {
+        it(`does not accept a ${terminal} as a bootstrap fetch completion`, async () => {
+            const adapter = createMockAdapter(16);
+            const { closes } = await bootstrapFetchInFlight(adapter);
+
+            adapter._triggerStreamClosed(100n, undefined, terminal);
+            await flush();
+
+            expect(closes).toEqual([false]);
+        });
+    }
+
+    it('still accepts a genuine peer FIN as a bootstrap fetch completion', async () => {
+        const adapter = createMockAdapter(16);
+        const { closes } = await bootstrapFetchInFlight(adapter);
+
+        adapter._triggerStreamClosed(100n, undefined, 'fin');
+        await flush();
+
+        expect(closes).toEqual([true]);
+    });
+
+    /** Stage a live catalog stream and record its lifecycle events. */
+    async function liveCatalogStreamInFlight(adapter: ReturnType<typeof createMockAdapter>) {
+        const { player } = await loadPlayer(adapter);
+        await flush();
+        ackCatalog(adapter);
+        await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
+        adapter._triggerMessage({
+            type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
+            endLocation: { group: varint(5n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
+        } as unknown as ControlMessage);
+        adapter._triggerStreamClosed(100n, undefined, 'fin');
+        await flush();
+        // A LIVE catalog object on the bound alias registers a live stream.
+        adapter._triggerObject(800n, {
+            kind: 'data', trackAlias: varint(1n), groupId: varint(6n), subgroupId: varint(0n),
+            objectId: varint(0n), publisherPriority: 128, extensions: undefined,
+            payload: enc(CATALOG),
+        } as unknown as MoqtObject);
+        await flush();
+        const live = (player as unknown as BootstrapInternals).catalogSlots.catalogLiveStreams.get(800n);
+        if (live === undefined) throw new Error('no live catalog stream registered');
+        const kinds: string[] = [];
+        const inner = live.coord.onLiveStreamEvent.bind(live.coord);
+        live.coord.onLiveStreamEvent = (sid, kind) => {
+            kinds.push(kind);
+            inner(sid, kind);
+        };
+        return { player, kinds };
+    }
+
+    for (const terminal of ['local-discard', 'error'] as const) {
+        it(`records a ${terminal} live-stream terminal as that exact kind`, async () => {
+            const adapter = createMockAdapter(16);
+            const { kinds } = await liveCatalogStreamInFlight(adapter);
+
+            adapter._triggerStreamClosed(800n, undefined, terminal);
+            await flush();
+
+            // Neither a clean FIN nor, falsely, a peer reset — and the callback
+            // must actually fire, which `not.toContain` alone would not prove.
+            expect(kinds).toEqual([terminal]);
+        });
+    }
+
+    it('still records a genuine peer FIN as live-stream fin evidence', async () => {
+        const adapter = createMockAdapter(16);
+        const { kinds } = await liveCatalogStreamInFlight(adapter);
+
+        adapter._triggerStreamClosed(800n, undefined, 'fin');
+        await flush();
+
+        expect(kinds).toEqual(['fin']);
     });
 });

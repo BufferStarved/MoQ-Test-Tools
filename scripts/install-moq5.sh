@@ -7,7 +7,8 @@ MOQ5_DIR="$ROOT_DIR/tools/moq5"
 DEPS_DIR="$ROOT_DIR/tools/deps"
 INSTALL_PREFIX="$MOQ5_DIR/install"
 PUBLISHER_BIN="$ROOT_DIR/tools/moq5-publisher/bin/moq5-fmp4-publish"
-# Default: openmoq/moq5 main (0cb6ecf picoquic terminal ownership).
+# Default: openmoq/moq5 main. Picoquic and picotls come from that
+# checkout's scripts/setup_picoquic_deps.sh pin, not floating HEAD.
 # Live-write publish_tracks is still open as openmoq/moq5#9 — apply
 # live-write-publish-tracks-catalog.patch so PUBLISH_OK Forward 0 still
 # puts the catalog on the wire.
@@ -110,6 +111,9 @@ ensure_moq5() {
     git -C "$MOQ5_DIR" remote add canary "$MOQ5_REPO"
   fi
   git -C "$MOQ5_DIR" fetch --depth 1 canary "$MOQ5_REF"
+  # The previous pin may still have the local patches applied in the
+  # worktree. Drop them, check out the requested ref, then re-apply.
+  git -C "$MOQ5_DIR" reset --hard
   git -C "$MOQ5_DIR" checkout -B "$MOQ5_REF" FETCH_HEAD
 }
 
@@ -122,6 +126,9 @@ apply_local_moq5_patches() {
       echo "Applied $(basename "$patch")"
     elif git -C "$MOQ5_DIR" apply --reverse --check "$patch" >/dev/null 2>&1; then
       echo "$(basename "$patch") already applied"
+    elif [[ "$(basename "$patch")" == live-write-publish-tracks-catalog.patch ]]; then
+      echo "ERROR: $patch did not apply. Live catalog write is required until openmoq/moq5#9 merges." >&2
+      exit 1
     else
       echo "WARNING: could not apply $patch" >&2
     fi
@@ -147,9 +154,12 @@ build_picotls() {
 }
 
 build_moq5() {
-  clone_dep picoquic "$PICOQUIC_REPO"
-  clone_dep picotls "$PICOTLS_REPO"
-  build_picotls
+  # moq5's own pin (commit + picoquic patches). A floating picoquic HEAD
+  # does not compile this tree's adapter tests.
+  echo "Building pinned picoquic/picotls from moq5 scripts/setup_picoquic_deps.sh"
+  local deps_env
+  deps_env="$(bash "$MOQ5_DIR/scripts/setup_picoquic_deps.sh")"
+  eval "$deps_env"
 
   local build_dir="$MOQ5_DIR/build-wt"
   "$CMAKE_BIN" -S "$MOQ5_DIR" -B "$build_dir" \
@@ -161,8 +171,8 @@ build_moq5() {
     -DMOQ_BUILD_ADAPTER_PICOQUIC=ON \
     -DMOQ_BUILD_ADAPTER_PICO_WT=ON \
     -DMOQ_BUILD_PICO_WT_MANAGED=ON \
-    -DMOQ_PICOQUIC_SOURCE_DIR="$DEPS_DIR/picoquic" \
-    -DMOQ_PICOTLS_PREFIX="$DEPS_DIR/picotls/build"
+    -DMOQ_PICOQUIC_SOURCE_DIR="$MOQ_PICOQUIC_SOURCE_DIR" \
+    -DMOQ_PICOTLS_PREFIX="$MOQ_PICOTLS_PREFIX"
 
   "$CMAKE_BIN" --build "$build_dir" -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
   "$CMAKE_BIN" --install "$build_dir"
@@ -175,8 +185,8 @@ build_publisher() {
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$INSTALL_PREFIX" \
     -DMOQ5_PREFIX="$INSTALL_PREFIX" \
-    -DMOQ_PICOQUIC_SOURCE_DIR="$DEPS_DIR/picoquic" \
-    -DMOQ_PICOTLS_PREFIX="$DEPS_DIR/picotls/build"
+    -DMOQ_PICOQUIC_SOURCE_DIR="${MOQ_PICOQUIC_SOURCE_DIR:-$DEPS_DIR/picoquic}" \
+    -DMOQ_PICOTLS_PREFIX="${MOQ_PICOTLS_PREFIX:-$DEPS_DIR/picotls/build}"
   "$CMAKE_BIN" --build "$pub_build" -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
   install -d "$(dirname "$PUBLISHER_BIN")"
   install -m 0755 "$pub_build/moq5-fmp4-publish" "$PUBLISHER_BIN"

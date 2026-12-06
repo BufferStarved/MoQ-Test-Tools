@@ -9,8 +9,8 @@
  * @module
  */
 
-import type { CatalogTrack, MediaTimelineEntry } from '@moqt/msf';
-import { parseMediaTimeline, mergeMediaTimeline, findLocationForPts } from '@moqt/msf';
+import type { CatalogState, CatalogTrack, MediaTimelineEntry } from '@openmoq/msf';
+import { parseMediaTimeline, mergeMediaTimeline, findLocationForPts, resolveTrackDependencies, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
 
 /**
  * Materialized state of a media timeline track.
@@ -27,19 +27,22 @@ export interface TimelineState {
   trackName: string;
   /** Track names this timeline covers. §7.2: MUST have depends. */
   depends: string[];
+  coverage?: readonly { readonly name: string; readonly namespace: readonly string[] }[];
 }
 
 /**
  * Create initial timeline state from a catalog track.
  * @see draft-ietf-moq-msf-00 §7.2 (catalog requirements)
  */
-export function createTimelineState(track: CatalogTrack): TimelineState {
+export function createTimelineState(track: CatalogTrack, catalog?: CatalogState, namespace: readonly string[] = []): TimelineState {
   return {
+    ...(catalog?.msfDraft === 'draft-02' ? { coverage: resolveTrackDependencies(track, catalog.tracks, catalog)
+      .map(t => ({ name: t.name, namespace: namespaceFieldsOf(t) ?? namespace })) } : {}),
     entries: [],
     trackDuration: track.trackDuration,
     isLive: track.isLive,
     trackName: track.name,
-    depends: track.depends ?? [],
+    depends: catalog?.msfDraft === 'draft-02' ? [] : (track.depends as string[] | undefined) ?? [],
   };
 }
 
@@ -53,7 +56,11 @@ export function createTimelineState(track: CatalogTrack): TimelineState {
  * @see draft-ietf-moq-msf-00 §7.3 (timeline updating)
  */
 export function processTimelineObject(state: TimelineState, payload: Uint8Array): TimelineState {
-  const newEntries = parseMediaTimeline(payload);
+  return mergeTimelineEntries(state, parseMediaTimeline(payload));
+}
+
+/** Merge already parsed records after their declaring owner has checked them. */
+export function mergeTimelineEntries(state: TimelineState, newEntries: MediaTimelineEntry[]): TimelineState {
   return {
     ...state,
     entries: mergeMediaTimeline(state.entries, newEntries),
@@ -90,4 +97,21 @@ export function getTimelineDuration(state: TimelineState): number | undefined {
   if (state.entries.length === 0) return undefined;
   const last = state.entries[state.entries.length - 1];
   return last?.mediaPts;
+}
+
+/** Exact explicit Location only; no PTS mapping or fallback across unknown entries. */
+export function findEncodeAnchor(state: TimelineState, groupId: bigint, objectId: bigint): MediaTimelineEntry | undefined {
+  if (groupId < 0n || objectId < 0n) return undefined;
+  const matches = state.entries.filter(entry => entry.location.every(value => Number.isSafeInteger(value) && value >= 0)
+    && BigInt(entry.location[0]) === groupId && BigInt(entry.location[1]) === objectId);
+  if (matches.length !== 1) return undefined;
+  const entry = matches[0]!;
+  return Number.isFinite(entry.mediaPts) && Number.isFinite(entry.wallclockTime) && entry.wallclockTime > 0
+    ? entry : undefined;
+}
+
+/** MSF-02 §7.2: coverage is a full identity after dependency expansion. */
+export function timelineCovers(state: Pick<TimelineState, 'depends' | 'coverage'>, name: string, namespace?: readonly string[]): boolean {
+  return state.coverage === undefined ? state.depends.includes(name)
+    : namespace !== undefined && state.coverage.some(t => t.name === name && sameNamespaceFields(t.namespace, namespace));
 }

@@ -46,7 +46,7 @@ export function ingestVmafSkipReason(options: {
     return "Webcam ingest VMAF needs a file reference on the ingest host";
   }
   if (!options.vmafAvailable) {
-    return "Ingest VMAF needs a Zixi TS recorder or a MoQ post-relay recorder (not WebRTC/WHIP)";
+    return "Ingest VMAF needs a recording of what this leg published (Zixi TS, MediaMTX fMP4, or a MoQ post-relay file). WHIP cannot tee an encoder capture.";
   }
   return null;
 }

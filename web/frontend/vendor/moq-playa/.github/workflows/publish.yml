@@ -1,0 +1,188 @@
+# Publish every packages/* tarball for a vMAJOR.MINOR.PATCH tag.
+# A manual run on main can resume the same release after CI-only repairs.
+#
+# Auth is npm Trusted Publisher (OIDC) - no NPM_TOKEN. Each package on
+# npmjs.com must authorize this file for this repo:
+#   Organization or user : the GitHub org/user that owns the repo
+#   Repository            : the repo name (not owner/name)
+#   Workflow filename     : publish.yml
+#   Environment           : leave empty unless you add `environment:` below
+#   Allowed actions       : npm publish
+#
+name: publish
+
+on:
+  push:
+    tags:
+      # Glob (not regex). The job still requires exact vMAJOR.MINOR.PATCH.
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to resume (vMAJOR.MINOR.PATCH)'
+        required: true
+        type: string
+
+concurrency:
+  group: publish-refs/tags/${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      NPM_CLI_VERSION: 11.19.1
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install npm CLI with trusted publishing support
+        run: npm install --global "npm@${NPM_CLI_VERSION}"
+
+      - name: Verify npm CLI version
+        run: |
+          set -euo pipefail
+          ver="$(npm --version)"
+          echo "npm ${ver}"
+          test "$ver" = "$NPM_CLI_VERSION"
+
+      - name: Verify release source and provenance
+        run: node scripts/validate-release-source.mjs
+
+      - name: Verify tag matches package versions
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag must be vMAJOR.MINOR.PATCH (got ${tag})"
+            exit 1
+          fi
+          expected="${tag#v}"
+          EXPECTED_VERSION="$expected" node <<'NODE'
+            const { readFileSync, readdirSync, existsSync } = require("fs");
+            const { join } = require("path");
+            const expected = process.env.EXPECTED_VERSION;
+            const root = JSON.parse(readFileSync("package.json", "utf8"));
+            if (root.version !== expected) {
+              console.error(`Root package.json version ${root.version} !== tag ${expected}`);
+              process.exit(1);
+            }
+            let n = 0;
+            for (const dir of readdirSync("packages")) {
+              const pf = join("packages", dir, "package.json");
+              if (!existsSync(pf)) continue;
+              const pkg = JSON.parse(readFileSync(pf, "utf8"));
+              if (pkg.private) continue;
+              if (pkg.version !== expected) {
+                console.error(`${pkg.name}: ${pkg.version} !== tag ${expected}`);
+                process.exit(1);
+              }
+              console.log(`  ${pkg.name}@${pkg.version}`);
+              n++;
+            }
+            if (n === 0) {
+              console.error("No publishable packages under packages/");
+              process.exit(1);
+            }
+            console.log(`Tag v${expected} matches ${n} package(s)`);
+          NODE
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm -r build
+
+      - name: Test standard
+        run: pnpm test --project standard
+
+      - name: Test native UDP correctness
+        run: pnpm test --project native-correctness --maxWorkers=1 --no-file-parallelism --retry=0
+
+      - name: Package README check
+        run: node scripts/generate-package-readmes.mjs --check
+
+      - name: Package export smoke (built bundles)
+        run: pnpm smoke:exports
+
+      - name: Pack publishable packages
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          pnpm --filter "./packages/*" pack --pack-destination "${PWD}/release"
+          ls -lh release/*.tgz
+
+      - name: Verify every package is bootstrapped on npm
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(./release/*.tgz)
+          if [ ${#tarballs[@]} -eq 0 ]; then
+            echo "No tarballs in release/"
+            exit 1
+          fi
+          for tgz in "${tarballs[@]}"; do
+            meta="$(tar -xOzf "$tgz" package/package.json)"
+            name="$(printf '%s' "$meta" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).name")"
+            if ! npm view "$name" name >/dev/null; then
+              echo "${name} must be published once before Trusted Publisher can manage it"
+              exit 1
+            fi
+          done
+
+      - name: Publish to npm
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(./release/*.tgz)
+          if [ ${#tarballs[@]} -eq 0 ]; then
+            echo "No tarballs in release/"
+            exit 1
+          fi
+          ordered="$(node scripts/order-release-tarballs.mjs "${tarballs[@]}")"
+          while IFS= read -r tgz; do
+            meta="$(tar -xOzf "$tgz" package/package.json)"
+            name="$(printf '%s' "$meta" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).name")"
+            version="$(printf '%s' "$meta" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+            # This template expression belongs to JavaScript, not the shell.
+            # shellcheck disable=SC2016
+            dependencies="$(printf '%s' "$meta" | node -e '
+              const pkg = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              for (const [name, version] of Object.entries(pkg.dependencies || {})) {
+                if (name.startsWith("@openmoq/")) console.log(`${name}@${version}`);
+              }
+            ')"
+            while IFS= read -r dependency; do
+              [ -z "$dependency" ] && continue
+              # Do not advance a dependent's latest tag until its exact canonical
+              # dependencies can actually be downloaded from the registry.
+              node scripts/wait-for-npm-package.mjs "$dependency"
+            done <<< "$dependencies"
+            versions="$(npm view "$name" versions --json)"
+            if VERSIONS_JSON="$versions" TARGET_VERSION="$version" node <<'NODE'
+              const value = JSON.parse(process.env.VERSIONS_JSON);
+              const versions = Array.isArray(value) ? value : [value];
+              process.exit(versions.includes(process.env.TARGET_VERSION) ? 0 : 1);
+          NODE
+            then
+              echo "Already on npm: ${name}@${version} - skipping"
+              node scripts/wait-for-npm-package.mjs "${name}@${version}"
+              continue
+            fi
+            echo "Publishing ${name}@${version} from ${tgz}"
+            npm publish "file:${tgz}" --access public
+            node scripts/wait-for-npm-package.mjs "${name}@${version}"
+          done <<< "$ordered"

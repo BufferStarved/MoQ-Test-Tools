@@ -100,6 +100,7 @@
       position: absolute; inset: 0;
       display: flex; align-items: center; justify-content: center;
       z-index: 15;
+      pointer-events: none;
     }
     .loading-spinner svg {
       width: 40px; height: 40px; color: rgba(255,255,255,0.6);
@@ -131,11 +132,25 @@
     .controls-row button:disabled { opacity: 0.3; cursor: default; }
     .controls-row svg { width: 20px; height: 20px; }
     .controls-spacer { flex: 1; }
+    .selection-note { display: block; margin-bottom: 6px; font-size: 0.7rem; color: #bbb; }
+    .selection-note:empty { display: none; }
+    .controls-row { flex-wrap: wrap; }
+    .view-control select {
+      max-width: 150px; min-width: 72px; height: 28px;
+      border: 1px solid rgba(255,255,255,0.15); border-radius: 5px;
+      background: #222; color: #e0e0e0; padding: 2px 6px; font-size: 0.75rem;
+    }
+    .view-control select:disabled { opacity: 0.5; }
+    @media (max-width: 520px) {
+      .controls-row { flex-wrap: wrap; }
+      .controls { padding-left: 8px; padding-right: 8px; }
+      .view-control select { max-width: 112px; }
+    }
 
     /* ─── Track dropdowns (in controls) ──────────── */
     .track-dropdown { position: relative; display: none; }
     .track-dropdown.visible { display: inline-block; }
-    .track-dropdown-btn {
+    .controls-row .track-dropdown-btn {
       padding: 4px 10px; border-radius: 5px;
       border: 1px solid rgba(255,255,255,0.15);
       background: rgba(255,255,255,0.06); color: #e0e0e0;
@@ -161,6 +176,7 @@
       padding: 6px 10px; border-radius: 5px; cursor: pointer;
       font-size: 0.8rem; color: #ccc; transition: background 0.1s;
     }
+    .track-dropdown-menu .track-dropdown-item { width: 100%; text-align: left; justify-content: space-between; gap: 8px; }
     .track-dropdown-item:hover { background: rgba(255,255,255,0.06); }
     .track-dropdown-item.active { background: rgba(96,165,250,0.12); color: #60a5fa; }
     .track-dropdown-item .item-detail {
@@ -298,9 +314,17 @@
     <div class="hint">Join mid-group via joining FETCH (live LOC tracks)</div>
     <label for="s-hash">Certificate Hash</label>
     <input id="s-hash" type="text" placeholder="(none)">
+    <label for="s-auth-profile">Token profile</label>
+    <select id="s-auth-profile">
+      <option value="cat4moq">CAT4MOQ (type 1)</option>
+      <option value="moqx-compat">moqx compatibility (type 16)</option>
+    </select>
+    <div class="hint">For a c4m token in an MSF URL: …/player/#msf:&lt;namespace&gt;--catalog&amp;c4m=&lt;token&gt;</div>
     <label for="s-version">Draft Version</label>
     <select id="s-version">
       <option value="">Auto (default moqt-16)</option>
+      <option value="23">Draft 23</option>
+      <option value="22">Draft 22</option>
       <option value="18">Draft 18</option>
       <option value="16">Draft 16</option>
       <option value="14">Draft 14</option>
@@ -335,7 +359,7 @@
 <div class="page">
   <div class="player-wrap" id="player-wrap">
     <canvas id="canvas" width="1920" height="1080"></canvas>
-    <video id="video" hidden autoplay style="max-width:100%;background:#000"></video>
+    <video id="video" hidden style="max-width:100%;background:#000"></video>
 
     <!-- Stats overlay -->
     <div id="stats-overlay" class="stats-overlay">
@@ -384,25 +408,33 @@
 
     <!-- Bottom control bar -->
     <div class="controls" id="controls" style="display:none">
+      <span class="selection-note">Program, view &amp; audio: start selected presentation anew</span>
+      <span id="selection-status" class="selection-note" role="status"></span>
       <div class="controls-row">
         <!-- Play/Pause -->
-        <button id="pause" title="Play/Pause">
+        <button id="pause" title="Stop / start selected presentation anew">
           <svg id="pause-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
         </button>
 
         <!-- Track dropdowns -->
+        <div id="program-control" class="view-control" hidden>
+          <select id="program-select" aria-label="Program (render group) — start selected presentation anew" title="Start selected presentation anew" disabled></select>
+        </div>
+        <div id="view-control" class="view-control" hidden>
+          <select id="view-select" aria-label="Video view — start selected presentation anew" title="Start selected presentation anew" disabled></select>
+        </div>
         <div id="video-track-dropdown" class="track-dropdown">
-          <div class="track-dropdown-btn" id="video-track-btn">
+          <button type="button" class="track-dropdown-btn" id="video-track-btn" disabled>
             <span id="video-track-label">Video</span>
             <span class="chevron">&#9660;</span>
-          </div>
+          </button>
           <div class="track-dropdown-menu" id="video-track-menu"></div>
         </div>
         <div id="audio-track-dropdown" class="track-dropdown">
-          <div class="track-dropdown-btn" id="audio-track-btn">
+          <button type="button" class="track-dropdown-btn" id="audio-track-btn" title="Start selected presentation anew" disabled>
             <span id="audio-track-label">Audio</span>
             <span class="chevron">&#9660;</span>
-          </div>
+          </button>
           <div class="track-dropdown-menu" id="audio-track-menu"></div>
         </div>
 

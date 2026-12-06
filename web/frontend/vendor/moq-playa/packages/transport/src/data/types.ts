@@ -95,11 +95,22 @@ export interface FetchObject {
 }
 
 /**
+ * What an End of Range says about the objects it covers.
+ * - `non-existent` (0x8C): they do not exist.
+ * - `unknown` (0x10C): their status is unknown.
+ * - `timed-out` (0x20C, draft 22+): their delivery timeout expired.
+ * - `gone` (0x40C, draft 23): the original publisher cannot deliver them and
+ *   does not know whether they exist (§2.1.2). Like `unknown`, never a reason
+ *   to infer non-existence.
+ */
+export type FetchRangeKind = 'non-existent' | 'unknown' | 'timed-out' | 'gone';
+
+/**
  * Special fetch marker indicating a range of non-existent objects.
  * @see draft-ietf-moq-transport-16 §10.4.4
  */
 export interface FetchEndOfRange {
-  /** The special flags value (0x8C or 0x10C). */
+  /** The special flags value (0x8C, 0x10C, 0x20C or 0x40C). */
   readonly flags: Varint;
   /** Group ID of the range end. */
   readonly groupId: bigint;
@@ -107,6 +118,8 @@ export interface FetchEndOfRange {
   readonly objectId: bigint;
   /** Whether objects are known to not exist (true) or status unknown (false). */
   readonly nonExistent: boolean;
+  /** The range's kind; set by the draft-18 and later decoders. */
+  readonly kind?: FetchRangeKind;
   /**
    * Raw Object Status code from the wire.
    * Present in draft-14 fetch status objects to preserve exact status semantics
@@ -114,6 +127,49 @@ export interface FetchEndOfRange {
    * @see draft-ietf-moq-transport-14 §10.4.4
    */
   readonly rawStatus?: Varint;
+}
+
+/**
+ * Byte layout of one data-stream object up to its payload: everything the
+ * complete-object decoders parse before slicing payload bytes. Header parsers
+ * return this, and the complete decoders return the one they used, so decoders
+ * and early observers share one grammar and one parse.
+ *
+ * `kind` separates Objects (normal data or a status) from FETCH indicators
+ * that describe no Object: End-of-Range, and draft 23's End of Group and End
+ * of Track (`'range'` for all three; the flags tell them apart). `payloadLength` is the
+ * exact wire value. `headerBytes` is relative to the parser's offset and runs
+ * through the end of the header, including an Object Status field when one is
+ * present. `propertiesOffset` is an ABSOLUTE index into the supplied buffer of
+ * the extension/property bytes exactly as the complete decoder slices them; it
+ * is undefined when that decoder leaves them undefined, and `propertiesLength`
+ * is then 0. Fields the stream header supplies (a subgroup object's group) are
+ * undefined here.
+ */
+export interface ObjectHeaderLayout {
+  readonly kind: 'object' | 'range';
+  readonly headerBytes: number;
+  readonly payloadLength: bigint;
+  readonly objectStatus: bigint | undefined;
+  readonly propertiesOffset: number | undefined;
+  readonly propertiesLength: number;
+  readonly groupId: bigint | undefined;
+  readonly subgroupId: bigint | undefined;
+  readonly objectId: bigint;
+  readonly publisherPriority: number | undefined;
+  readonly isDatagram: boolean;
+}
+
+/**
+ * draft-23 §11.4.2.2: End of Group (0x80) or End of Track (0x81) on a FETCH
+ * stream. Neither carries fields; `groupId` / `objectId` locate the prior
+ * Object, the last in its Group (or, for End of Track, in the Track).
+ */
+export interface FetchEndMarker {
+  readonly flags: Varint;
+  readonly marker: 'end-of-group' | 'end-of-track';
+  readonly groupId: bigint;
+  readonly objectId: bigint;
 }
 
 /**
@@ -146,7 +202,12 @@ export interface ObjectDatagram {
  */
 export type DataStreamHeader =
   | { readonly type: 'subgroup'; readonly header: SubgroupHeader }
-  | { readonly type: 'fetch'; readonly header: FetchHeader };
+  /**
+   * `fill` (draft 22 §3.4): a fill fetch stream, whose FETCH_HEADER carries the
+   * Request ID of the SUBSCRIBE (or REQUEST_UPDATE) that asked for the fill. It
+   * has no FETCH_OK: a FIN completes it, a reset fails it.
+   */
+  | { readonly type: 'fetch'; readonly header: FetchHeader; readonly fill?: boolean };
 
 /**
  * Discriminated union for objects delivered via subscription.
@@ -162,6 +223,13 @@ export type MoqtObject =
  */
 export interface MoqtObjectData {
   readonly kind: 'data';
+  /** The delivering subgroup header declares it contains the group's largest
+   * object. Not an assertion that THIS object is last. Absent for FETCH/datagrams. */
+  readonly subgroupContainsEndOfGroup?: boolean;
+  /** True only for the first object of a FIRST_OBJECT-marked subgroup stream.
+   * False for later objects or an unmarked stream; undefined for older drafts,
+   * datagrams, and FETCH delivery. */
+  readonly isFirstObjectInSubgroup?: boolean;
   readonly trackAlias: bigint;
   readonly groupId: bigint;
   readonly subgroupId: bigint;
@@ -179,6 +247,10 @@ export interface MoqtObjectData {
  */
 export interface MoqtObjectGap {
   readonly kind: 'gap';
+  /** Same delivering-subgroup header evidence as on data objects. */
+  readonly subgroupContainsEndOfGroup?: boolean;
+  /** Same per-object FIRST_OBJECT evidence as {@link MoqtObjectData}. */
+  readonly isFirstObjectInSubgroup?: boolean;
   readonly trackAlias: bigint;
   readonly groupId: bigint;
   readonly subgroupId: bigint;

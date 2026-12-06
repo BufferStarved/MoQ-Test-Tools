@@ -1,21 +1,22 @@
+import { serveDemoSubscribe } from './demo-publication.js';
 /**
  * Node WebTransport MoQT demo server.
  *
  * Accepts WebTransport sessions on a path, adapts each to Playa's `WebTransportLike`,
  * drives a `MoqtConnection(18, { role: 'server' })`, completes MoQT SETUP, and answers
  * a SUBSCRIBE for the fixed demo track with a tiny object stream (see
- * `serveDemoSubscribe`). This is a TOY publisher — no relay/fanout/cache/auth.
+ * `serveDemoSubscribe`). Relay mode instead forwards newly received Objects on
+ * registered tracks; viewers retrieve history with FETCH. Neither mode provides
+ * route authorization.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Http3Server, quicheLoaded } from '@fails-components/webtransport';
-import { MoqtConnection } from '@moqt/webtransport';
-import { RequestError18 } from '@moqt/transport';
+import { MoqtConnection } from '@openmoq/webtransport';
 import { fileURLToPath } from 'node:url';
 import { nodeSessionToWebTransportLike } from './wt-adapter.js';
 import { loadCert } from './cert.js';
-import { DEMO_NAMESPACE, DEMO_TRACK, DEMO_ALIAS, DEMO_PAYLOADS, te, td, nsStr } from './demo.js';
-import { Relay } from './relay.js';
+import { Relay, type RelayOptions } from './relay.js';
 
 const log = (...a: unknown[]) => console.log('[server]', ...a);
 
@@ -32,15 +33,21 @@ export interface StartServerOptions {
 export interface RunningServer {
   readonly port: number;
   readonly url: string;
-  stop: () => void;
+  readonly closed: Promise<void>;
+  stop: () => Promise<void>;
+}
+
+export interface StartRelayServerOptions extends Omit<StartServerOptions, 'relay'> {
+  relayOptions?: RelayOptions;
 }
 
 /** Convenience: a relay-mode server sharing one in-memory {@link Relay} route table. */
 export async function startRelayServer(
-  opts: Omit<StartServerOptions, 'relay'> = {},
+  opts: StartRelayServerOptions = {},
 ): Promise<RunningServer & { relay: Relay }> {
-  const relay = new Relay();
-  const srv = await startServer({ ...opts, relay });
+  const { relayOptions, ...serverOptions } = opts;
+  const relay = new Relay(relayOptions);
+  const srv = await startServer({ ...serverOptions, relay });
   return { ...srv, relay };
 }
 
@@ -55,6 +62,8 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
 
   const { cert, privKey } = loadCert();
   const server: any = new Http3Server({ port, host, secret: 'moqt-node-example', cert, privKey });
+  const closed: Promise<void> = Promise.resolve(server.closed);
+  void closed.catch(() => undefined);
   server.startServer();
   await server.ready;
 
@@ -64,7 +73,15 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
 
   void acceptLoop(server, path, opts.onEstablished, opts.relay);
 
-  return { port: boundPort, url, stop: () => { try { server.stopServer(); } catch { /* ignore */ } } };
+  let stopping: Promise<void> | undefined;
+  return {
+    port: boundPort,
+    url,
+    closed,
+    stop: () => stopping ??= Promise.resolve()
+      .then(() => server.stopServer())
+      .then(() => closed),
+  };
 }
 
 async function acceptLoop(
@@ -116,7 +133,8 @@ async function handleSession(
     conn.onMessage = (m) => log('onMessage:', m.type);
 
     if (relay) {
-      // Relay mode: forward objects from one publisher to all subscribers.
+      relay.setupConnection(conn);
+      // Relay mode: forward new objects from accepted publishers to subscribers.
       conn.onSubscribe = (requestId, namespace, trackName) => {
         void relay.handleSubscribe(conn, requestId, namespace, trackName);
       };
@@ -124,7 +142,7 @@ async function handleSession(
       // ONLY that subscription — the viewer connection stays open.
       conn.onSubscribeClosed = (requestId) => relay.removeSubscription(conn, requestId);
       conn.onPublish = (publish) => { void relay.handlePublish(conn, publish); };
-      // Serve standalone + joining FETCH from the latest-group live cache (§10.12).
+      // Serve standalone + joining FETCH from bounded, proven history (§10.12).
       conn.onFetch = (requestId, fetch) => { void relay.handleFetch(conn, requestId, fetch); };
       // §5.1: a Forward 0→1 REQUEST_UPDATE_OK must communicate the CURRENT
       // Largest Location — supply it from the live cache per subscription.
@@ -145,49 +163,18 @@ async function handleSession(
   }
 }
 
-/**
- * Toy publisher: accept a SUBSCRIBE for the fixed demo track and push
- * DEMO_PAYLOADS as a single subgroup of objects. NOT a relay — there is no upstream
- * source, route table, or caching; the bytes are generated right here.
- */
-async function serveDemoSubscribe(
-  conn: MoqtConnection,
-  requestId: bigint,
-  namespace: Uint8Array[],
-  trackName: Uint8Array,
-): Promise<void> {
-  const wantNs = DEMO_NAMESPACE.join('/');
-  const gotNs = nsStr(namespace);
-  const gotName = td(trackName);
-  if (gotNs !== wantNs || gotName !== DEMO_TRACK) {
-    log(`SUBSCRIBE for ${gotNs}/${gotName} — not the demo track; rejecting`);
-    await conn.rejectSubscribe(requestId, RequestError18.DOES_NOT_EXIST, 'unknown track');
-    return;
-  }
-
-  try {
-    await conn.acceptSubscribe(requestId, DEMO_ALIAS);
-    log(`accepted SUBSCRIBE ${gotNs}/${gotName} (alias=${DEMO_ALIAS}); publishing ${DEMO_PAYLOADS.length} objects`);
-
-    // One subgroup (group 0, subgroup 0). Object 0 is the first object ever in this
-    // subgroup, so set firstObject (draft-18 FIRST_OBJECT bit).
-    const sid = await conn.openSubgroup(DEMO_ALIAS, 0n, 0n, { publisherPriority: 128, firstObject: true });
-    for (let i = 0; i < DEMO_PAYLOADS.length; i++) {
-      await conn.sendObject(sid, BigInt(i), te(DEMO_PAYLOADS[i]!));
-    }
-    await conn.closeSubgroup(sid);
-    log('published demo objects');
-  } catch (err) {
-    log('publish error:', (err as Error).message);
-  }
-}
-
 // ── CLI entrypoint ──────────────────────────────────────────────────────────
 const isMain = process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
   startServer()
     .then((srv) => {
-      const shutdown = () => { log('shutting down'); srv.stop(); process.exit(0); };
+      const shutdown = () => {
+        log('shutting down');
+        void srv.stop().then(() => process.exit(0), (error) => {
+          log('shutdown failed:', (error as Error).message);
+          process.exit(1);
+        });
+      };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
       log('ready — connect a client (e.g. `pnpm client`), or Ctrl-C to stop');

@@ -95,7 +95,8 @@ class MediaMtxParserTests(unittest.TestCase):
         self.assertEqual(snap.pkt_rcv_drop, 2)
         self.assertEqual(snap.pkt_snd_drop, 1)
         self.assertEqual(snap.pkt_snd_loss, 3)
-        self.assertEqual(snap.ts_continuity_counter_errors, 4)
+        self.assertEqual(snap.inbound_frames_in_error, 4)
+        self.assertEqual(snap.ts_continuity_counter_errors, 0)
 
     def test_ignores_other_path(self):
         snap = self.poller._snapshot_from_prometheus(SAMPLE_OTHER_PATH)

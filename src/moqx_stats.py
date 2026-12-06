@@ -79,6 +79,19 @@ class MoqxStatsSnapshot:
     quic_packet_retransmissions: int = 0
     quic_bytes_written: int = 0
     quic_bytes_read: int = 0
+    # Job-window counters added with moqx main (961023b). 0 until scraped.
+    fetch_success: int = 0
+    cwnd_blocked: int = 0
+    datagrams_dropped_write: int = 0
+    persistent_congestion: int = 0
+    pto: int = 0
+    # Histogram totals. Interval means are computed by the poller.
+    object_ack_sum_us: float = 0.0
+    object_ack_count: int = 0
+    quic_rtt_sum_ms: float = 0.0
+    quic_rtt_count: int = 0
+    cwnd_hint_sum_bytes: float = 0.0
+    cwnd_hint_count: int = 0
 
 
 class MoqxStatsPoller:
@@ -96,6 +109,14 @@ class MoqxStatsPoller:
         self._metrics_url = ""
         self._enabled = False
         self._baseline: MoqxBaseline | None = None
+        # Mean of histogram samples since the previous scrape. None until a
+        # second scrape shows new observations — a 0 would claim the hop was free.
+        self.last_object_ack_ms: float | None = None
+        self.last_quic_rtt_ms: float | None = None
+        self.last_cwnd_bytes: int | None = None
+        self._prev_ack: tuple[float, int] | None = None
+        self._prev_rtt: tuple[float, int] | None = None
+        self._prev_cwnd: tuple[float, int] | None = None
 
         explicit = os.environ.get("MOQX_ADMIN_URL", "").rstrip("/")
         wanted_port = admin_port_for_endpoint(endpoint_url)
@@ -140,6 +161,19 @@ class MoqxStatsPoller:
             return self._latest
 
         self._latest = self._parse(body)
+        self.last_object_ack_ms = _interval_mean_ms(
+            self._latest.object_ack_sum_us, self._latest.object_ack_count, self._prev_ack, scale=1000.0
+        )
+        self._prev_ack = (self._latest.object_ack_sum_us, self._latest.object_ack_count)
+        self.last_quic_rtt_ms = _interval_mean_ms(
+            self._latest.quic_rtt_sum_ms, self._latest.quic_rtt_count, self._prev_rtt, scale=1.0
+        )
+        self._prev_rtt = (self._latest.quic_rtt_sum_ms, self._latest.quic_rtt_count)
+        cwnd_mean = _interval_mean_ms(
+            self._latest.cwnd_hint_sum_bytes, self._latest.cwnd_hint_count, self._prev_cwnd, scale=1.0
+        )
+        self._prev_cwnd = (self._latest.cwnd_hint_sum_bytes, self._latest.cwnd_hint_count)
+        self.last_cwnd_bytes = int(cwnd_mean) if cwnd_mean and cwnd_mean > 0 else None
         if self._baseline is None:
             self._baseline = MoqxBaseline(
                 quic_packet_loss=self._latest.quic_packet_loss,
@@ -150,6 +184,11 @@ class MoqxStatsPoller:
                 subscribe_success=self._latest.subscribe_success,
                 subscribe_error=self._latest.subscribe_error,
                 subscribe_error_track_not_exist=self._latest.subscribe_error_track_not_exist,
+                fetch_success=self._latest.fetch_success,
+                cwnd_blocked=self._latest.cwnd_blocked,
+                datagrams_dropped_write=self._latest.datagrams_dropped_write,
+                persistent_congestion=self._latest.persistent_congestion,
+                pto=self._latest.pto,
             )
         return self._latest
 
@@ -192,6 +231,21 @@ class MoqxStatsPoller:
             ),
             quic_bytes_written=max(0, current.quic_bytes_written - base.quic_bytes_written),
             quic_bytes_read=current.quic_bytes_read,
+            fetch_success=max(0, current.fetch_success - base.fetch_success),
+            cwnd_blocked=max(0, current.cwnd_blocked - base.cwnd_blocked),
+            datagrams_dropped_write=max(
+                0, current.datagrams_dropped_write - base.datagrams_dropped_write
+            ),
+            persistent_congestion=max(
+                0, current.persistent_congestion - base.persistent_congestion
+            ),
+            pto=max(0, current.pto - base.pto),
+            object_ack_sum_us=current.object_ack_sum_us,
+            object_ack_count=current.object_ack_count,
+            quic_rtt_sum_ms=current.quic_rtt_sum_ms,
+            quic_rtt_count=current.quic_rtt_count,
+            cwnd_hint_sum_bytes=current.cwnd_hint_sum_bytes,
+            cwnd_hint_count=current.cwnd_hint_count,
         )
 
     @staticmethod
@@ -212,6 +266,58 @@ class MoqxBaseline:
     subscribe_success: int = 0
     subscribe_error: int = 0
     subscribe_error_track_not_exist: int = 0
+    fetch_success: int = 0
+    cwnd_blocked: int = 0
+    datagrams_dropped_write: int = 0
+    persistent_congestion: int = 0
+    pto: int = 0
+
+
+def _interval_mean_ms(
+    total: float,
+    count: int,
+    previous: tuple[float, int] | None,
+    *,
+    scale: float,
+) -> float | None:
+    """Mean of histogram observations since the previous scrape.
+
+    ``scale`` converts the histogram sum into milliseconds (1000 for
+    microseconds, 1 for an already-millisecond histogram). The first scrape
+    only sets the baseline: a lifetime mean would mix earlier jobs on a
+    reused relay.
+    """
+    if previous is None or scale <= 0:
+        return None
+    delta_count = count - previous[1]
+    if delta_count <= 0:
+        return None
+    delta_sum = total - previous[0]
+    if delta_sum < 0:
+        return None
+    return (delta_sum / delta_count) / scale
+
+
+def histogram_sum_count(body: str, name: str) -> tuple[float, int]:
+    """Prometheus histogram ``_sum`` and ``_count`` for ``name``."""
+    total = 0.0
+    count = 0
+    sum_name = f"{name}_sum"
+    count_name = f"{name}_count"
+    for line in body.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        head, _, raw = line.rpartition(" ")
+        metric = head.split("{", 1)[0]
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if metric == sum_name:
+            total = value
+        elif metric == count_name:
+            count = int(value)
+    return total, count
 
 
 def metric_value(body: str, name: str, labels: str = "") -> int:
@@ -264,6 +370,20 @@ def parse_moqx_metrics(body: str) -> MoqxStatsSnapshot:
         ),
         quic_bytes_written=metric_value(body, "moqx_quicBytesWritten_total"),
         quic_bytes_read=metric_value(body, "moqx_quicBytesRead_total"),
+        fetch_success=(
+            metric_value(body, "moqx_pubFetchSuccess_total")
+            + metric_value(body, "moqx_subFetchSuccess_total")
+        ),
+        cwnd_blocked=metric_value(body, "moqx_quicCwndBlocked_total"),
+        datagrams_dropped_write=metric_value(body, "moqx_quicDatagramsDroppedOnWrite_total"),
+        persistent_congestion=metric_value(body, "moqx_quicPersistentCongestion_total"),
+        pto=metric_value(body, "moqx_quicPTO_total"),
+        object_ack_sum_us=histogram_sum_count(body, "moqx_moqObjectAckLatency_microseconds")[0],
+        object_ack_count=histogram_sum_count(body, "moqx_moqObjectAckLatency_microseconds")[1],
+        quic_rtt_sum_ms=histogram_sum_count(body, "moqx_quicRttSample_milliseconds")[0],
+        quic_rtt_count=histogram_sum_count(body, "moqx_quicRttSample_milliseconds")[1],
+        cwnd_hint_sum_bytes=histogram_sum_count(body, "moqx_quicCwndHintBytesSample_bytes")[0],
+        cwnd_hint_count=histogram_sum_count(body, "moqx_quicCwndHintBytesSample_bytes")[1],
     )
 
 
@@ -289,6 +409,13 @@ def snapshot_delta(current: MoqxStatsSnapshot, base: MoqxStatsSnapshot) -> MoqxS
         ),
         quic_bytes_written=max(0, current.quic_bytes_written - base.quic_bytes_written),
         quic_bytes_read=current.quic_bytes_read,
+        fetch_success=max(0, current.fetch_success - base.fetch_success),
+        cwnd_blocked=max(0, current.cwnd_blocked - base.cwnd_blocked),
+        datagrams_dropped_write=max(
+            0, current.datagrams_dropped_write - base.datagrams_dropped_write
+        ),
+        persistent_congestion=max(0, current.persistent_congestion - base.persistent_congestion),
+        pto=max(0, current.pto - base.pto),
     )
 
 
@@ -351,6 +478,11 @@ def snapshot_as_probe_dict(snap: MoqxStatsSnapshot) -> dict:
         "publish_namespace_success": snap.publish_namespace_success,
         "publish_received": snap.publish_received,
         "publish_done": snap.publish_done,
+        "fetch_success": snap.fetch_success,
+        "cwnd_blocked": snap.cwnd_blocked,
+        "datagrams_dropped_write": snap.datagrams_dropped_write,
+        "persistent_congestion": snap.persistent_congestion,
+        "pto": snap.pto,
         "quic_packet_loss": snap.quic_packet_loss,
         "quic_packet_retransmissions": snap.quic_packet_retransmissions,
         "quic_bytes_written": snap.quic_bytes_written,

@@ -21,7 +21,7 @@
  * @module
  */
 
-import type { VideoChunkInit, AudioChunkInit, VideoFrameMarking } from '@moqt/loc';
+import type { VideoChunkInit, AudioChunkInit, VideoFrameMarking } from '@openmoq/loc';
 
 // ─── State constants ────────────────────────────────────────────────
 
@@ -165,6 +165,13 @@ export class DecoderStateMachine {
         }
         this._state = DecoderState.NEEDS_KEYFRAME;
         return { action: 'reset', reason: 'gap detected' };
+    }
+
+    /** Start a different track without reconfiguring identical codec bytes. */
+    notifyTrackSwitch(): FrameDecision {
+        this._state = this.lastConfig === null ? DecoderState.IDLE
+            : this._mediaType === 'audio' ? DecoderState.DECODING : DecoderState.NEEDS_KEYFRAME;
+        return { action: 'reset', reason: 'track changed' };
     }
 
     /**

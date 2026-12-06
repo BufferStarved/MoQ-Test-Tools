@@ -10,7 +10,7 @@
  * @module
  */
 
-import { parseCatalogAuto, parseMsf01Delta, type Catalog, type CatalogTrack, type Msf01Delta } from '@moqt/msf';
+import { parseCatalogAuto, parseMsf01Delta, type Catalog, type CatalogTrack, type Msf01Delta } from '@openmoq/msf';
 import type { ErrorCategory } from './schema-types.js';
 import type { ExecResult } from './exec-compare.js';
 
@@ -59,12 +59,28 @@ function projectTrack(t: CatalogTrack): Record<string, unknown> {
   if (t.parentNamespace !== undefined) o['parentNamespace'] = t.parentNamespace;
   if (t.targetLatency !== undefined) o['targetLatency'] = numStr(t.targetLatency);
   if (t.trackDuration !== undefined) o['trackDuration'] = numStr(t.trackDuration);
+  if (t.accessibleWindowTime !== undefined) o['accessibleWindowTime'] = numStr(t.accessibleWindowTime);
+  if (t.keyframeSpacing !== undefined) o['keyframeSpacing'] = numStr(t.keyframeSpacing);
+  if (t.packagingMetadata !== undefined) o['packagingMetadata'] = t.packagingMetadata;
+  if (t.encryptionScheme !== undefined) o['encryptionScheme'] = t.encryptionScheme;
+  if (t.authInfo !== undefined) o['authInfo'] = t.authInfo;
   if (t.maxGrpSapStartingType !== undefined) o['maxGrpSapStartingType'] = numStr(t.maxGrpSapStartingType);
   if (t.maxObjSapStartingType !== undefined) o['maxObjSapStartingType'] = numStr(t.maxObjSapStartingType);
   // MSF-01 / CMSF-01.
   if (t.initRef !== undefined) o['initRef'] = t.initRef;
+  // draft-einarsson-moq-locmaf-01 §5.
+  if (t.locmafVersion !== undefined) o['locmafVersion'] = t.locmafVersion;
   if (t.template !== undefined) o['template'] = numStrDeep(t.template);
   if (t.contentProtectionRefIDs !== undefined) o['contentProtectionRefIDs'] = [...t.contentProtectionRefIDs];
+  // MSF-01 §5.2.9.
+  if (t.buffers !== undefined) {
+    const b: Record<string, unknown> = {};
+    for (const key of ['min', 'target', 'max'] as const) {
+      const value = t.buffers[key];
+      if (value !== undefined) b[key] = numStr(value);
+    }
+    o['buffers'] = b;
+  }
   return o;
 }
 

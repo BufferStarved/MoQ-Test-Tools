@@ -119,7 +119,11 @@ export type IngestEndpointId =
   | `${HostIngestPrefix}_moq_relay`
   | `${HostIngestPrefix}_moq_relay_d18`
   | "custom"
-  | "aws_zixi";
+  | "aws_zixi"
+  | "local_srt_mediamtx"
+  | "local_rtmp_mediamtx"
+  | "local_whip_mediamtx"
+  | "local_moq_relay_d18";
 
 export interface IngestEndpointOption {
   id: IngestEndpointId;
@@ -221,6 +225,26 @@ const INGEST_ENDPOINT_DEFS: Omit<IngestEndpointOption, "available">[] = [
     label: "Custom URL",
     detail: "Provide your own ingest endpoint.",
   },
+  {
+    id: "local_srt_mediamtx",
+    label: "This Mac · SRT",
+    detail: "Local MediaMTX. ./scripts/local-stack.sh",
+  },
+  {
+    id: "local_rtmp_mediamtx",
+    label: "This Mac · RTMP",
+    detail: "Local MediaMTX. ./scripts/local-stack.sh",
+  },
+  {
+    id: "local_whip_mediamtx",
+    label: "This Mac · WebRTC",
+    detail: "Local MediaMTX WHIP/WHEP. ./scripts/local-stack.sh",
+  },
+  {
+    id: "local_moq_relay_d18",
+    label: "This Mac · MoQ",
+    detail: "Local moqx draft-18 on :14433. ./scripts/local-stack.sh",
+  },
 ];
 
 /** Draft-16 :4433 stays up but is not offered. Same stall; draft-18 is the MoQ path. */
@@ -250,6 +274,10 @@ const PRESET_IDS_BY_ENDPOINT: Record<string, Partial<Record<string, string>>> = 
 );
 PRESET_IDS_BY_ENDPOINT.custom = {};
 PRESET_IDS_BY_ENDPOINT.aws_zixi = presetIdsFor(HOST_BY_ID.aws_east, "zixi");
+PRESET_IDS_BY_ENDPOINT.local_srt_mediamtx = { srt: "local_mediamtx_srt" };
+PRESET_IDS_BY_ENDPOINT.local_rtmp_mediamtx = { rtmp: "local_mediamtx_rtmp" };
+PRESET_IDS_BY_ENDPOINT.local_whip_mediamtx = { webrtc: "local_mediamtx_whip" };
+PRESET_IDS_BY_ENDPOINT.local_moq_relay_d18 = { moq: "local_moq_relay_d18" };
 
 function encodeHostById(host: CloudEncodeHostId): EncodeHostDef {
   return HOST_BY_ID[host];
@@ -349,8 +377,12 @@ export function moqDraftForIngest(ingestEndpointId: string): 16 | 18 {
   return ingestEndpointId.includes("moq_relay_d18") ? 18 : 16;
 }
 
-/** Prod :4433 uses a ≤14-day WT cert + hash pin. Canary :14433 uses public LE. */
+/** Prod :4433 uses a ≤14-day WT cert + hash pin. Public :14433 uses Let's Encrypt.
+ *  The on-Mac relay is also self-signed, so Local test pins that cert. */
 export function moqPinTlsCertForIngest(ingestEndpointId: string): boolean {
+  if (ingestEndpointId.startsWith("local_")) {
+    return true;
+  }
   return !ingestEndpointId.includes("moq_relay_d18");
 }
 

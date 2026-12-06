@@ -221,6 +221,10 @@ export interface PlaybackMetricsSnapshot {
    * MoQ leg (2026-08-22).
    */
   playback_behind_live_sec?: number;
+  /** Playa captureTimestampAgeMs. Not glass delay. */
+  playback_capture_age_ms?: number;
+  /** Playa encodeToPresentationMs when a qualified encode anchor exists. */
+  playback_encode_to_glass_ms?: number;
   /** Cumulative seconds the player spent in a rebuffer/stalled state. */
   playback_rebuffer_sec: number;
   playback_error_count?: number;

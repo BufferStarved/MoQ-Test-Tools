@@ -436,7 +436,7 @@ export function AboutPage() {
         <ol className="about-list numbered">
           <li>
             <strong>Encode/Publish</strong> — bitrate, frame rate, send rate, client memory,
-            client network jitter, encode lag / speed / FPS stability, and encoder-side VMAF /
+            client network jitter, encode lag / speed / frame-rate variation, and encoder-side VMAF /
             PSNR / SSIM when enabled
           </li>
           <li>

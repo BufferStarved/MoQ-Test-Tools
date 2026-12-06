@@ -26,6 +26,9 @@ results/
 uploads/
 !uploads/.gitkeep
 
+# On-Mac Local test certs and MediaMTX recordings
+.local-stack/
+
 # Built/native tool trees (install scripts recreate these)
 tools/moq5/
 tools/deps/

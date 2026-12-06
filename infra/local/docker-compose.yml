@@ -1,0 +1,44 @@
+# Local replica of the ingest half of the bench: MediaMTX (SRT, RTMP, WHIP/WHEP,
+# LL-HLS) and moqx draft-18. Does not touch the public relays.
+#
+# Docker Desktop on macOS has no host network, so ports are published onto
+# 127.0.0.1. Start with ./scripts/local-stack.sh
+
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.15.3
+    container_name: moq-local-mediamtx
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1935:1935"
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:8890:8890/udp"
+      - "127.0.0.1:8189:8189/udp"
+      - "127.0.0.1:9997:9997"
+      - "127.0.0.1:9998:9998"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+      - ../../.local-stack/recordings:/recordings
+
+  moqx:
+    # Local only. Public :14433 stays ghcr.io/openmoq/moqx:71fab3a.
+    # 961023b is openmoq/moqx main @ 2026-12-06 (moxygen ac50c4d).
+    image: ghcr.io/openmoq/moqx:961023b
+    container_name: moq-local-moqx
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:14433:14433/udp"
+      - "127.0.0.1:18000:18000"
+    volumes:
+      - ../../.local-stack/certs:/certs:ro
+    environment:
+      MOQX_CERT: /certs/fullchain.pem
+      MOQX_KEY: /certs/privkey.pem
+      MOQX_PORT: "14433"
+      MOQX_PICO_ENABLE: "false"
+      MOQX_ADMIN_PORT: "18000"
+      MOQX_ENDPOINT: /moq-relay
+      MOQX_BIND_ADDR: 0.0.0.0
+      MOQX_THREADS: "2"
+      MOQX_LOG_LEVEL: "0"

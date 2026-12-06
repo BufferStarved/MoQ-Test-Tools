@@ -41,7 +41,8 @@ export type BenchmarkPresetId =
   | "build-your-own"
   | "cloud-compare"
   | "contribution-compare"
-  | "webrtc-vs-moq";
+  | "webrtc-vs-moq"
+  | "local-test";
 
 /** Wizard steps a recipe may lock (hide) after apply. Encode bitrate / policy / VMAF stay open. */
 export type RecipeWizardStep = "testScope" | "source" | "encoder" | "outputs";
@@ -129,7 +130,20 @@ export const PRESET_COMPARISON_DEFS: BenchmarkPresetDef[] = BENCHMARK_PRESET_DEF
 
 export const BUILD_YOUR_OWN_DEF = BENCHMARK_PRESET_DEFS.find((item) => item.id === "build-your-own");
 
+/** On-Mac four-protocol run. Not part of the cloud preset group. */
+export const LOCAL_TEST_DEF: BenchmarkPresetDef = {
+  id: "local-test",
+  label: "Local test",
+  hint: "SRT, RTMP, WebRTC, and MoQ on this Mac. Run ./scripts/local-stack.sh first.",
+  locks: ["testScope", "source", "outputs"],
+  lockedSummary:
+    "Color Bars to local MediaMTX and local moqx. Players stay on this Mac. VMAF scores here when the checkbox is on.",
+};
+
 export function recipeDef(id: BenchmarkPresetId | null): BenchmarkPresetDef | undefined {
+  if (id === "local-test") {
+    return LOCAL_TEST_DEF;
+  }
   return id ? BENCHMARK_PRESET_DEFS.find((item) => item.id === id) : undefined;
 }
 
@@ -512,6 +526,55 @@ export function applyBenchmarkPreset(
       encoder,
       testScope: options.currentTestScope ?? TEST_SCOPE_E2E,
       endpoints,
+    };
+  }
+  if (id === "local-test") {
+    return {
+      source: "dummy",
+      encoder: "ffmpeg",
+      testScope: TEST_SCOPE_E2E,
+      endpoints: [
+        {
+          id: nextId(),
+          protocol: "srt",
+          ingestEndpointId: "local_srt_mediamtx",
+          endpointUrl: "",
+          vmafAvailable: false,
+          serverMetricsAvailable: false,
+          playbackMode: "ll-hls",
+          playbackDvr: false,
+        },
+        {
+          id: nextId(),
+          protocol: "rtmp",
+          ingestEndpointId: "local_rtmp_mediamtx",
+          endpointUrl: "",
+          vmafAvailable: false,
+          serverMetricsAvailable: false,
+          playbackMode: "ll-hls",
+          playbackDvr: false,
+        },
+        {
+          id: nextId(),
+          protocol: "webrtc",
+          ingestEndpointId: "local_whip_mediamtx",
+          endpointUrl: "",
+          vmafAvailable: false,
+          serverMetricsAvailable: false,
+          playbackMode: "whep",
+          playbackDvr: false,
+        },
+        {
+          id: nextId(),
+          protocol: "moq",
+          ingestEndpointId: "local_moq_relay_d18",
+          endpointUrl: "",
+          vmafAvailable: false,
+          serverMetricsAvailable: false,
+          playbackMode: "moq",
+          playbackDvr: false,
+        },
+      ],
     };
   }
   if (id === "protocol-compare") {

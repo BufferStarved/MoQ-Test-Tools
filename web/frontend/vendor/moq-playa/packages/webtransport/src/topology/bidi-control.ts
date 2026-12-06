@@ -21,8 +21,9 @@ import {
   type ControlCodec,
   type DataCodec,
   type DraftVersion,
-} from '@moqt/transport';
+} from '@openmoq/transport';
 import { ControlStreamFramer } from '../framer.js';
+import { isRequestStreamDraft } from '@openmoq/transport';
 
 /** The per-version codec bundle for a single-bidi-control-stream topology. */
 export interface BidiControlTopology {
@@ -37,7 +38,7 @@ export interface BidiControlTopology {
 
 /**
  * Build the {@link BidiControlTopology} bundle for a draft version.
- * @param version Draft version (default: 16). Throws for drafts without a wired
+ * @param version Draft version (default: 16, the newest draft with a bidi control stream). Throws for drafts without a wired
  *   bidi-control codec (e.g. draft-18, which uses the uni-pair topology).
  */
 export function createBidiControlTopology(version: DraftVersion = 16): BidiControlTopology {
@@ -46,7 +47,7 @@ export function createBidiControlTopology(version: DraftVersion = 16): BidiContr
   // single-bidi-control path, which casts DecodedControlMessage to a fully
   // correlated ControlMessage — that is only sound for draft-14/16. Reject it
   // explicitly here rather than relying on the data codec to throw.
-  if (version === 18) {
+  if (isRequestStreamDraft(version)) {
     throw new Error('createBidiControlTopology: draft-18 uses the uni-pair topology, not single-bidi control');
   }
   const control = createControlCodec(version);

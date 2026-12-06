@@ -9,10 +9,30 @@ import { describe, it, expect, vi } from 'vitest';
 import { MoqtConnection } from './adapter.js';
 import { createLoopback, flush } from './testkit/loopback.js';
 import { connectedPair, withProtocol, ns, nm } from './testkit/pair.js';
-import { SessionState, ForwardState, varint, SessionError, RequestError18, decodeSubgroupHeader18, createControlCodec, encodeObjectDatagram18, encodeSubgroupHeader18, encodeSubgroupObject18, writeLocation, locationEncodingLength } from '@moqt/transport';
+import { SessionState, ForwardState, varint, SessionError, RequestError18, decodeSubgroupHeader18, createControlCodec, encodeObjectDatagram18, encodeSubgroupHeader18, encodeSubgroupObject18, writeLocation, locationEncodingLength } from '@openmoq/transport';
 
 const codec18 = createControlCodec(18);
-import type { MoqtObject, ControlMessage, Goaway, RequestErrorMsg } from '@moqt/transport';
+import type { MoqtObject, ControlMessage, Goaway, RequestErrorMsg } from '@openmoq/transport';
+
+/** Install only the metadata this fixture owns; unknown or replaced owners are unavailable. */
+function fixturePublicationHead(
+  connection: MoqtConnection,
+  requestId: bigint,
+  head: { group: bigint; object: bigint } | null,
+  direction: 'incoming' | 'outgoing' = 'incoming',
+): void {
+  const current = () => direction === 'incoming'
+    ? connection.session.getIncomingSubscription(requestId)
+    : connection.session.getOutgoingPublish(requestId);
+  const owner = current();
+  if (!owner) throw new Error('Fixture publication owner unavailable');
+  connection.setLargestLocationProvider(id => {
+    if (id !== requestId || current() !== owner || owner.isTerminated) {
+      throw new Error('Fixture publication owner unavailable');
+    }
+    return head ? { ...head } : null;
+  });
+}
 
 describe('MoqtConnection(18) loopback — SETUP handshake', () => {
   it('client and server both reach ESTABLISHED via the uni SETUP pair', async () => {
@@ -149,6 +169,8 @@ describe('MoqtConnection(18) loopback — peer REQUEST_UPDATE on outbound PUBLIS
     const outPub = client.session.getOutgoingPublish(requestId);
     expect(outPub?.forwardState).toBe(ForwardState.ACTIVE); // established, forwarding
 
+    // This owned publisher has produced no objects.
+    fixturePublicationHead(client, requestId, null, 'outgoing');
     // Peer sends REQUEST_UPDATE (FORWARD=0 → pause) on the SAME PUBLISH stream.
     const updates: ControlMessage[] = [];
     client.onMessage = (m) => updates.push(m);
@@ -414,6 +436,78 @@ describe('MoqtConnection(18) loopback — §5.1 pending SUBSCRIBE superseded by 
 });
 
 describe('MoqtConnection(18) loopback — outbound PUBLISH lifecycle (data + PUBLISH_DONE)', () => {
+  it.each([14, 16, 18, 22, 23] as const)('draft %s exposes end-of-group subgroup evidence on every data object before FIN', async (draft) => {
+    const { client, server, errors } = await connectedPair(draft);
+    const received: MoqtObject[] = [];
+    let requestId = -1n;
+    server.onSubscribe = (id) => { requestId = id; };
+    const pending = client.subscribeTrack(ns('live'), nm('vid'), { onObject: (object) => received.push(object) });
+    await flush();
+    await server.acceptSubscribe(requestId, 33n);
+    await pending;
+    const final = await server.openSubgroup(33n, 7n, 1n, { endOfGroup: true });
+    const other = await server.openSubgroup(33n, 7n, 2n, { endOfGroup: false });
+    await server.sendObject(final, 5n, new Uint8Array([1]));
+    await server.sendObject(final, 6n, new Uint8Array([2]));
+    await server.sendObject(other, 0n, new Uint8Array([3]));
+    await flush();
+    expect(received.filter((o) => o.subgroupId === 1n).map((o) => o.subgroupContainsEndOfGroup)).toEqual([true, true]);
+    expect(received.find((o) => o.subgroupId === 2n)?.subgroupContainsEndOfGroup).toBe(false);
+    await server.closeSubgroup(final); await server.closeSubgroup(other);
+    await flush();
+    expect(errors).toEqual([]);
+  });
+
+  it('carries per-object FIRST_OBJECT evidence through publication routing without guessing from object IDs', async () => {
+    const { client, server, errors } = await connectedPair();
+    const received: MoqtObject[] = [];
+    let requestId = -1n;
+    server.onPublish = (publish) => {
+      requestId = publish.requestId;
+      publish.onObject = (object) => received.push(object);
+    };
+    await client.publish(ns('live'), nm('vid'), 33n);
+    await flush();
+    await server.acceptSubscribe(requestId, 33n);
+    const first = await client.openSubgroup(33n, 7n, 1n, { firstObject: true });
+    const resumed = await client.openSubgroup(33n, 7n, 2n, { firstObject: false });
+    await client.sendObject(first, 5n, new Uint8Array([1]));
+    await client.sendObject(resumed, 0n, new Uint8Array([2]));
+    await client.sendObject(first, 6n, new Uint8Array([3]));
+    await client.closeSubgroup(first);
+    await client.closeSubgroup(resumed);
+    await flush();
+    expect(received.filter((o) => o.subgroupId === 1n).map((o) => [o.objectId, o.isFirstObjectInSubgroup]))
+      .toEqual([[5n, true], [6n, false]]);
+    expect(received.find((o) => o.subgroupId === 2n)?.isFirstObjectInSubgroup).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  it('preserves FIRST_OBJECT on an end-of-group gap with a derived subgroup ID', async () => {
+    const { client, server, a, errors } = await connectedPair();
+    const received: MoqtObject[] = [];
+    let requestId = -1n;
+    server.onPublish = (publish) => {
+      requestId = publish.requestId;
+      publish.onObject = (object) => received.push(object);
+    };
+    await client.publish(ns('live'), nm('vid'), 33n);
+    await flush();
+    await server.acceptSubscribe(requestId, 33n);
+    const writer = (await a.createUnidirectionalStream()).getWriter();
+    await writer.write(encodeSubgroupHeader18({ typeByte: 0x52, trackAlias: 33n, groupId: 7n,
+      subgroupId: 0n, publisherPriority: 128, hasExtensions: false, isEndOfGroup: false,
+      isFirstObjectInSubgroup: true }));
+    await writer.write(encodeSubgroupObject18({ objectId: 5n, payload: new Uint8Array(),
+      status: 3n, extensions: undefined }, false, 0n, true));
+    await vi.waitFor(() => { expect(errors).toEqual([]); expect(received).toHaveLength(1); });
+    await writer.close();
+    await flush();
+    expect(errors).toEqual([]);
+    expect(received.map((o) => [o.kind, o.subgroupId, o.objectId, o.isFirstObjectInSubgroup]))
+      .toEqual([['gap', 5n, 5n, true]]);
+  });
+
   it('delivers subgroup FIN to the inbound PUBLISH after its objects', async () => {
     const { client, server, errors } = await connectedPair();
     let pubReqId = -1n;
@@ -631,25 +725,34 @@ describe('MoqtConnection loopback — failed subscription REQUEST_UPDATE termina
 });
 
 describe('MoqtConnection(18) loopback — deterministic failed-update termination', () => {
-  /** Establish a paused (FORWARD 0) subscription on a provider-less server. */
-  async function pausedPair() {
-    const pair = await connectedPair();
+  /** Establish an active subscription on a provider-less server. */
+  async function activePair(version: 14 | 16 | 18 = 18) {
+    const pair = await connectedPair(version);
     let subReqId = -1n;
     pair.server.onSubscribe = (rid) => { subReqId = rid; };
     const clientMsgs: ControlMessage[] = [];
     pair.client.onMessage = (m) => clientMsgs.push(m);
-    const reqId = await pair.client.subscribe(ns('live'), nm('vid'), { forward: 0 } as never);
+    const reqId = await pair.client.subscribe(ns('live'), nm('vid'), { forward: 1 } as never);
     await flush();
-    await pair.server.acceptSubscribe(subReqId, 7n, {
+    await pair.server.acceptSubscribe(subReqId, 7n, version === 18 ? {
       parameters: new Map([[0x09n, [{ group: 5n, object: 1n }]]]) as never,
-    });
+    } : undefined);
     await flush();
     return { ...pair, subReqId, reqId, clientMsgs };
+  }
+  async function pausePair(pair: Awaited<ReturnType<typeof activePair>>): Promise<void> {
+    // The source still owns the head advertised at establishment. Setup pause
+    // succeeds; the subsequent resume deliberately loses its metadata source.
+    fixturePublicationHead(pair.server, pair.subReqId, { group: 5n, object: 1n });
+    await pair.client.requestUpdate(pair.reqId, { forward: 0 });
+    await flush();
+    pair.server.setLargestLocationProvider(() => { throw new Error('Fixture publication source unavailable'); });
   }
   const doneMsgs = (msgs: ControlMessage[]) => msgs.filter((m) => m.type === 'PUBLISH_DONE') as Array<{ statusCode: bigint }>;
 
   it('a HELD createUnidirectionalStream defers the terminal deterministically; release aborts the op and PUBLISH_DONE flows', async () => {
-    const { client, server, b, subReqId, reqId, clientMsgs, errors } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, b, subReqId, reqId, clientMsgs, errors } = pair;
     // Hold the server transport's NEXT uni-stream open indefinitely.
     const origCreate = b.createUnidirectionalStream.bind(b);
     let release: (() => void) | null = null;
@@ -658,6 +761,7 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     const heldOpen = server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     heldOpen.catch(() => { /* expected: self-invalidated */ });
     await flush();
+    await pausePair(pair);
 
     // The failed resume: REQUEST_ERROR flows, but the terminal WAITS on the
     // reservation barrier (no timers, no arbitrary turn budget).
@@ -674,7 +778,9 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     // against the bumped generation, the barrier resolves, the terminal flows.
     release!();
     await expect(heldOpen).rejects.toThrow();
-    await flush(); await flush();
+    // Incoming streams are classified before delivery, so observe the
+    // terminal rather than assuming a fixed number of microtask turns.
+    for (let i = 0; i < 8 && doneMsgs(clientMsgs).length === 0; i++) await flush();
     const dones = doneMsgs(clientMsgs);
     expect(dones).toHaveLength(1);
     expect(BigInt(dones[0]!.statusCode)).toBe(0x8n);       // UPDATE_FAILED
@@ -688,7 +794,8 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     // stream we cannot prove was reset. Announcing a clean end anyway would let
     // the deferred FIN reach the peer AFTER the terminal — so the transaction
     // must terminate the SESSION instead of sending PUBLISH_DONE.
-    const { client, server, b, subReqId, reqId, clientMsgs } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, b, subReqId, reqId, clientMsgs } = pair;
 
     // The next server subgroup stream accepts its header but its close() and
     // abort() both hang: the writer becomes unreachable but stays OPEN.
@@ -706,6 +813,7 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     const hungFin = server.closeSubgroup(sid);
     hungFin.catch(() => { /* never settles */ });
     await flush();
+    await pausePair(pair);
 
     await client.requestUpdate(reqId, { forward: 1 });
     // Wait past the abort deadline so the transaction reaches its decision.
@@ -720,11 +828,70 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     expect(String(server.session.state).toLowerCase()).not.toBe('established');
   }, 15_000);
 
+  it.each([
+    [14, true, 'unsubscribe'], [14, false, 'unsubscribe'],
+    [16, true, 'unsubscribe'], [16, false, 'unsubscribe'],
+    [18, true, 'unsubscribe'], [18, false, 'unsubscribe'],
+    [18, true, 'failed update'], [18, false, 'failed update'],
+  ] as const)('draft-%s pending-FIN cancellation requires a transport reset proof (provided=%s, %s)', async (version, provided, path) => {
+    const pair = await activePair(version);
+    const { client, server, b, reqId, clientMsgs } = pair;
+    let rejectFin!: (error: unknown) => void;
+    let reset = false;
+    b.createUnidirectionalStream = async () => new WritableStream<Uint8Array>({
+      start(controller) {
+        controller.signal.addEventListener('abort', () => {
+          reset = true;
+          rejectFin(controller.signal.reason);
+        });
+      },
+      close: () => new Promise<void>((_, reject) => { rejectFin = reject; }),
+    });
+    const resetSendStream = vi.fn(async (writer: WritableStreamDefaultWriter<Uint8Array>, reason: unknown, fin?: Promise<void>) => {
+      try { await writer.abort(reason); }
+      catch (error) {
+        if (error !== reason || !fin) throw error;
+        if (!await fin.then(() => false, (finError) => finError === reason)) throw error;
+      }
+    });
+    if (provided) Object.assign(b, { resetSendStream });
+    const sid = await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
+    const fin = server.closeSubgroup(sid);
+    const finOutcome = fin.catch((error) => error);
+    await flush();
+    if (path === 'unsubscribe') await client.unsubscribe(reqId);
+    else {
+      await pausePair(pair);
+      await client.requestUpdate(reqId, { forward: 1 });
+    }
+    for (let i = 0; i < 8; i++) await flush();
+    expect(reset).toBe(true);
+    expect(String(server.session.state).toLowerCase() === 'established').toBe(provided);
+    expect(resetSendStream).toHaveBeenCalledTimes(provided ? 1 : 0);
+    expect(await finOutcome).toBeInstanceOf(Error);
+    if (path === 'failed update') expect(doneMsgs(clientMsgs)).toHaveLength(provided ? 1 : 0);
+  });
+
+  it.each(['reject', 'throw', 'hang'])('an unproven transport-specific reset fails closed (%s)', async (mode) => {
+    const { client, server, b, reqId } = await activePair();
+    await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
+    const resetSendStream = vi.fn(() => {
+      if (mode === 'throw') throw new Error('reset failed');
+      return mode === 'reject' ? Promise.reject(new Error('reset failed')) : new Promise<void>(() => {});
+    });
+    Object.assign(b, { resetSendStream });
+    await client.unsubscribe(reqId);
+    if (mode === 'hang') await new Promise((resolve) => setTimeout(resolve, 1200));
+    await flush(); await flush(); await flush();
+    expect(resetSendStream).toHaveBeenCalledTimes(1);
+    expect(String(server.session.state).toLowerCase()).not.toBe('established');
+  });
+
   it('an ORDINARY cancellation whose reset is unproven also fails closed (§5.1.1 applies everywhere)', async () => {
     // The MUST-reset rule is not specific to the failed-update transaction: a
     // plain subscription cancellation that cannot reset its streams must close
     // the session too, or an unreset stream survives silently.
-    const { client, server, b, reqId } = await pausedPair();
+    const { client, server, b, reqId } = await activePair();
     const origCreate = b.createUnidirectionalStream.bind(b);
     (b as { createUnidirectionalStream: () => Promise<unknown> }).createUnidirectionalStream =
       async () => {
@@ -747,7 +914,8 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
   it('a fail-closed local reset closes with INTERNAL_ERROR, not PROTOCOL_VIOLATION', async () => {
     // Our inability to reset our own writer is not peer misconduct — blaming
     // the peer with PROTOCOL_VIOLATION would misattribute the failure.
-    const { client, server, b, reqId } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, b, reqId } = pair;
     const closes: Array<{ code: number }> = [];
     const origClose = b.close.bind(b);
     (b as { close: (i?: { closeCode?: number; reason?: string }) => void }).close = (info) => {
@@ -765,6 +933,7 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
       };
     await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     await flush();
+    await pausePair(pair);
 
     await client.requestUpdate(reqId, { forward: 1 });
     await flush(); await flush(); await flush();
@@ -779,7 +948,8 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     // The abort phase is bounded, but so must be the operation barrier: a
     // reservation that never settles would otherwise hold the transaction
     // forever, sending neither PUBLISH_DONE nor closing the session.
-    const { client, server, b, reqId, clientMsgs } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, b, reqId, clientMsgs } = pair;
     // Hold the server's next uni-stream open forever: the reserved openSubgroup
     // never settles, so awaitPublisherOpsSettled would never resolve.
     (b as { createUnidirectionalStream: () => Promise<unknown> }).createUnidirectionalStream =
@@ -787,6 +957,7 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     const heldOpen = server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     heldOpen.catch(() => { /* never settles */ });
     await flush();
+    await pausePair(pair);
 
     const start = Date.now();
     await client.requestUpdate(reqId, { forward: 1 });
@@ -803,7 +974,8 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
   it('a REJECTED stream reset also fails closed: no PUBLISH_DONE, session terminated (§5.1.1)', async () => {
     // The reset is unproven whether the abort hangs OR rejects — a writer whose
     // abort() failed is still an open transport stream.
-    const { client, server, b, reqId, clientMsgs } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, b, reqId, clientMsgs } = pair;
     const origCreate = b.createUnidirectionalStream.bind(b);
     (b as { createUnidirectionalStream: () => Promise<unknown> }).createUnidirectionalStream =
       async () => {
@@ -815,6 +987,7 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
       };
     await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     await flush();
+    await pausePair(pair);
 
     await client.requestUpdate(reqId, { forward: 1 });
     await flush(); await flush(); await flush();
@@ -827,10 +1000,12 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
   it('a PROVEN stream reset proceeds to exactly one PUBLISH_DONE', async () => {
     // The positive counterpart: when every abort fulfils, the transaction must
     // still send exactly one clean terminal and leave the session established.
-    const { client, server, subReqId, reqId, clientMsgs, errors } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, subReqId, reqId, clientMsgs, errors } = pair;
     const sid = await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     await server.sendObject(sid, 0n, new Uint8Array([1, 2, 3]));
     await flush();
+    await pausePair(pair);
 
     await client.requestUpdate(reqId, { forward: 1 });
     await flush(); await flush(); await flush();
@@ -844,7 +1019,9 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
   }, 15_000);
 
   it('a terminal WRITE failure is surfaced as a session failure — never a silent split-brain', async () => {
-    const { server, client, subReqId, reqId } = await pausedPair();
+    const pair = await activePair();
+    const { server, client, subReqId, reqId } = pair;
+    await pausePair(pair);
     const ctx = (server as unknown as { inboundRequestContexts: Map<bigint, { writeMessage(m: unknown): Promise<void> }> })
       .inboundRequestContexts.get(subReqId)!;
     const origWrite = ctx.writeMessage.bind(ctx);
@@ -864,7 +1041,9 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
     // A PUBLISH_DONE that hangs (rather than rejecting) leaves the peer
     // believing the subscription is established, so not-settling must be
     // treated exactly like a write failure — bounded, then fail closed.
-    const { server, client, b, subReqId, reqId, clientMsgs, errors } = await pausedPair();
+    const pair = await activePair();
+    const { server, client, b, subReqId, reqId, clientMsgs, errors } = pair;
+    await pausePair(pair);
     const closes: number[] = [];
     const origClose = b.close.bind(b);
     (b as { close: (i?: { closeCode?: number; reason?: string }) => void }).close = (info) => {
@@ -901,7 +1080,9 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
   }, 20_000);
 
   it('a concurrent prior termination is idempotent — exactly one PUBLISH_DONE, no session failure', async () => {
-    const { client, server, subReqId, reqId, clientMsgs, errors } = await pausedPair();
+    const pair = await activePair();
+    const { client, server, subReqId, reqId, clientMsgs, errors } = pair;
+    await pausePair(pair);
     await client.requestUpdate(reqId, { forward: 1 });     // fails → terminates
     await flush(); await flush();
     expect(doneMsgs(clientMsgs)).toHaveLength(1);
@@ -919,19 +1100,27 @@ describe('MoqtConnection(18) loopback — deterministic failed-update terminatio
 });
 
 describe('MoqtConnection(18) loopback — publisher terminalization ownership', () => {
-  async function pausedPair22() {
+  async function activePair22() {
     const pair = await connectedPair();
     let subReqId = -1n;
     pair.server.onSubscribe = (rid) => { subReqId = rid; };
     const clientMsgs: ControlMessage[] = [];
     pair.client.onMessage = (m) => clientMsgs.push(m);
-    const reqId = await pair.client.subscribe(ns('live'), nm('vid'), { forward: 0 } as never);
+    const reqId = await pair.client.subscribe(ns('live'), nm('vid'), { forward: 1 } as never);
     await flush();
     await pair.server.acceptSubscribe(subReqId, 7n, {
       parameters: new Map([[0x09n, [{ group: 5n, object: 1n }]]]) as never,
     });
     await flush();
     return { ...pair, subReqId, reqId, clientMsgs };
+  }
+  async function pausePair22(pair: Awaited<ReturnType<typeof activePair22>>): Promise<void> {
+    // The source still owns the head advertised at establishment. Setup pause
+    // succeeds; the subsequent resume deliberately loses its metadata source.
+    fixturePublicationHead(pair.server, pair.subReqId, { group: 5n, object: 1n });
+    await pair.client.requestUpdate(pair.reqId, { forward: 0 });
+    await flush();
+    pair.server.setLargestLocationProvider(() => { throw new Error('Fixture publication source unavailable'); });
   }
   type Internals = {
     outgoingStreams: Map<bigint, { writer: { abort(e?: unknown): Promise<void>; write(b: unknown): Promise<void> }; subscriptionRequestId?: bigint }>;
@@ -944,7 +1133,8 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
   const relatedStreams = (i: Internals, rid: bigint) => [...i.outgoingStreams.values()].filter((st) => st.subscriptionRequestId === rid);
 
   it('a HELD writer abort does not reopen the window: a new subgroup during the abort REJECTS and no stream survives DONE', async () => {
-    const { client, server, subReqId, reqId, clientMsgs, errors } = await pausedPair22();
+    const pair = await activePair22();
+    const { client, server, subReqId, reqId, clientMsgs, errors } = pair;
     const internals = server as unknown as Internals;
     // One open subgroup whose writer.abort() we hold.
     const sid = await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
@@ -954,6 +1144,7 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
     st.writer.abort = (e?: unknown) => new Promise<void>((resolve) => {
       releaseAbort = () => { void origAbort(e).catch(() => {}); resolve(); };
     });
+    await pausePair22(pair);
     // Termination begins; the abort is held mid-transaction…
     const updateP = client.requestUpdate(reqId, { forward: 1 });
     await flush();
@@ -974,7 +1165,7 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
   });
 
   it('a held createUnidirectionalStream released AFTER session close: the open rejects and every publisher map stays empty', async () => {
-    const { server, b, subReqId } = await pausedPair22();
+    const { server, b, subReqId } = await activePair22();
     const internals = server as unknown as Internals;
     const origCreate = b.createUnidirectionalStream.bind(b);
     let release: (() => void) | null = null;
@@ -995,7 +1186,8 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
   });
 
   it('a HELD sendObject write on another stream: DONE is sent with no related stream remaining; the late write cannot revive one', async () => {
-    const { client, server, subReqId, reqId, clientMsgs, errors } = await pausedPair22();
+    const pair = await activePair22();
+    const { client, server, subReqId, reqId, clientMsgs, errors } = pair;
     const internals = server as unknown as Internals;
     const sid = await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
     const st = internals.outgoingStreams.get(sid)!;
@@ -1004,6 +1196,7 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
     const writeP = server.sendObject(sid, 0n, new Uint8Array([1]));
     writeP.catch(() => { /* may reject on termination */ });
     await flush();
+    await pausePair22(pair);
     await client.requestUpdate(reqId, { forward: 1 });
     await flush(); await flush();
     expect(doneMsgs(clientMsgs)).toHaveLength(1);
@@ -1026,7 +1219,7 @@ describe('MoqtConnection(18) loopback — publisher terminalization ownership', 
   });
 
   it('two termination transactions racing behind a gate: one PUBLISH_DONE, no duplicate close, no leaked waiter', async () => {
-    const { server, subReqId, reqId, client, clientMsgs, errors } = await pausedPair22();
+    const { server, subReqId, reqId, client, clientMsgs, errors } = await activePair22();
     const internals = server as unknown as Internals;
     // Gate both transactions behind a held writer abort so they overlap.
     const sid = await server.openSubgroup(7n, 0n, 0n, { publisherPriority: 1 } as never);
@@ -1209,6 +1402,8 @@ describe('MoqtConnection(18) loopback — terminal-alias guard delivery timeout 
 
     // A REQUEST_UPDATE raising the object delivery timeout is STAGED, not committed
     // at send — it applies only when the peer's REQUEST_OK arrives (§10.9 / finding).
+    // No objects are published in this fixture; emptiness belongs to this exact owner.
+    fixturePublicationHead(server, subReqId, null);
     await client.requestUpdate(sub.requestId, { objectDeliveryTimeout: varint(60_000n) });
     await flush(16); // let REQUEST_OK round-trip and commit
     expect(client.session.getSubscription(sub.requestId)?.requestedDeliveryTimeoutMs).toBe(60_000);
@@ -1227,12 +1422,15 @@ describe('MoqtConnection(18) loopback — terminal-alias guard delivery timeout 
       const { client, server } = await connectedPair(18, { clientOptions: { terminatedAliasTtlMs: 1_000 } });
       let subReqId = -1n;
       server.onSubscribe = (rid) => { subReqId = rid; };
-      const subP = client.subscribeTrack(ns('live'), nm('vid'), { onObject: () => { /* none */ } });
+      // Exercise immediate discard and its terminal alias guard.
+      const subP = client.subscribeTrack(ns('live'), nm('vid'), { terminalDelivery: 'discard', onObject: () => { /* none */ } });
       await flush();
       await server.acceptSubscribe(subReqId, 9n); // no initial timeout
       await flush();
       const sub = await subP;
       // Commit a 60s object timeout (REQUEST_UPDATE → REQUEST_OK).
+      // No objects are published in this fixture; emptiness belongs to this exact owner.
+      fixturePublicationHead(server, subReqId, null);
       await client.requestUpdate(sub.requestId, { objectDeliveryTimeout: varint(60_000n) });
       await flush(16);
 
@@ -1620,6 +1818,7 @@ describe('MoqtConnection(18) loopback — joining FETCH (§10.12.2)', () => {
 
   it('settle-time gate honors a REQUEST_UPDATE Forward=1 that lands before accept (§10.12.2 pending updates first)', async () => {
     const { client, server, errors } = await connectedPair();
+    server.setLargestLocationProvider(() => null); // This fixture has sent no Objects.
     const fetches: bigint[] = [];
     server.onFetch = (rid) => { fetches.push(rid); };
     const clientErrors: RequestErrorMsg[] = [];
@@ -1695,6 +1894,7 @@ describe('MoqtConnection(18) loopback — joining FETCH (§10.12.2)', () => {
 
   it('RESPONSE ORDER on the wire: exactly [SUBSCRIBE_OK, REQUEST_OK] (§10.8)', async () => {
     const { client, server, a, errors } = await connectedPair();
+    server.setLargestLocationProvider(() => null); // This fixture has sent no Objects.
     const subReqId = await client.subscribe(ns('live'), nm('vid'), { forward: ForwardState.PAUSED });
     await flush();
     await client.requestUpdate(subReqId, { forward: true });
@@ -1710,6 +1910,7 @@ describe('MoqtConnection(18) loopback — joining FETCH (§10.12.2)', () => {
 
   it('RESPONSE ORDER with multiple pending updates: [SUBSCRIBE_OK, REQUEST_OK, REQUEST_OK] FIFO', async () => {
     const { client, server, a, errors } = await connectedPair();
+    server.setLargestLocationProvider(() => null); // This fixture has sent no Objects.
     const subReqId = await client.subscribe(ns('live'), nm('vid'), { forward: ForwardState.PAUSED });
     await flush();
     await client.requestUpdate(subReqId, { forward: true });
@@ -1726,6 +1927,7 @@ describe('MoqtConnection(18) loopback — joining FETCH (§10.12.2)', () => {
 
   it('REJECTING a pending SUBSCRIBE with a deferred update leaves the client ESTABLISHED (stream FIN, no close)', async () => {
     const { client, server, a, errors } = await connectedPair();
+    server.setLargestLocationProvider(() => null); // This fixture has sent no Objects.
     const subReqId = await client.subscribe(ns('live'), nm('vid'));
     await flush();
     await client.requestUpdate(subReqId, { forward: false });
@@ -1987,6 +2189,7 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
 
   it('any message after PUBLISH_DONE in the same chunk is rejected (§10.11: nothing follows the terminal message)', async () => {
     const { client, server, a, errors } = await connectedPair();
+    client.onError = error => { errors.push(error); void client.close(); };
     const seen: ControlMessage[] = [];
     client.onMessage = (m) => seen.push(m);
     const subReqId = await client.subscribe(ns('live'), nm('vid'));
@@ -2007,6 +2210,8 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
     expect(seen.some((m) => m.type === 'PUBLISH_DONE')).toBe(true);
     expect(errors.some((e) => /terminal|after.*PUBLISH_DONE|PUBLISH_DONE.*terminal/i.test(e.message))).toBe(true);
     expect(client.session.state).toBe(SessionState.CLOSED);
+    expect(a.closeInfo?.closeCode).toBe(0x3);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: true, cause: expect.any(Error) });
   });
 
   it('PUBLISH_DONE terminal completion: subscriber FINs its send direction and drains to the clean peer FIN', async () => {
@@ -2093,7 +2298,8 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
 
   it('receiver of PUBLISH_DONE takes the early-discard path: STOP_SENDING on the subscription\'s open data streams', async () => {
     const { client, server, a, b, errors } = await connectedPair();
-    const subReqId = await client.subscribe(ns('live'), nm('vid'));
+    // Exercise immediate discard and its terminal alias guard.
+    const subReqId = await client.subscribe(ns('live'), nm('vid'), { terminalDelivery: 'discard' });
     await flush();
     await server.acceptSubscribe(subReqId, 7n);
     await flush();
@@ -2132,7 +2338,8 @@ describe('MoqtConnection(18) loopback — terminal-lifecycle interleavings', () 
     const pair = await connectedPair(18, opts);
     const seen: ControlMessage[] = [];
     pair.client.onMessage = (m) => seen.push(m);
-    const subReqId = await pair.client.subscribe(ns('live'), nm('vid'));
+    // Exercise immediate discard and its terminal alias guard.
+    const subReqId = await pair.client.subscribe(ns('live'), nm('vid'), { terminalDelivery: 'discard' });
     await flush();
     await pair.server.acceptSubscribe(subReqId, 7n);
     await flush();
@@ -2471,7 +2678,8 @@ describe('MoqtConnection(18) loopback — receiver terminal/alias lifecycle', ()
     const { client, server, a, b, errors } = await connectedPair(18, { clientOptions: { terminatedAliasTtlMs: 10_000 } });
     const d1: string[] = [];
     let rid1 = -1n; server.onSubscribe = (r) => { rid1 = r; };
-    const p1 = client.subscribeTrack(ns('live'), nm('v1'), { onObject: (o) => d1.push(`${o.groupId}:${o.objectId}`) });
+    // Exercise immediate discard and its terminal alias guard.
+    const p1 = client.subscribeTrack(ns('live'), nm('v1'), { terminalDelivery: 'discard', onObject: (o) => d1.push(`${o.groupId}:${o.objectId}`) });
     await flush();
     await server.acceptSubscribe(rid1, 7n);
     await p1;
@@ -2552,7 +2760,8 @@ describe('MoqtConnection(18) loopback — receiver terminal/alias lifecycle', ()
 
   async function acceptedForReceiver(clientOptions?: { terminatedAliasTtlMs?: number }) {
     const pair = await connectedPair(18, { clientOptions });
-    const subReqId = await pair.client.subscribe(ns('live'), nm('vid'));
+    // Exercise immediate discard and its terminal alias guard.
+    const subReqId = await pair.client.subscribe(ns('live'), nm('vid'), { terminalDelivery: 'discard' });
     await flush();
     await pair.server.acceptSubscribe(subReqId, 7n);
     await flush();
@@ -2686,7 +2895,8 @@ describe('MoqtConnection(18) loopback — terminal session-state transitions and
     it(`alias reuse while an incomplete old generation (${kind}) is still guarded is REFUSED — never bound, never misdelivered`, async () => {
       const { client, server, a, b, errors } = await connectedPair(18, { clientOptions: { terminatedAliasTtlMs: 10_000 } });
       let rid1 = -1n; server.onSubscribe = (r) => { rid1 = r; };
-      const p1 = client.subscribeTrack(ns('live'), nm('v1'), { onObject: () => { /* sub1 */ } });
+      // Exercise immediate discard and its terminal alias guard.
+      const p1 = client.subscribeTrack(ns('live'), nm('v1'), { terminalDelivery: 'discard', onObject: () => { /* sub1 */ } });
       await flush();
       await server.acceptSubscribe(rid1, 7n);
       await p1;
@@ -3291,6 +3501,35 @@ describe('MoqtConnection(18) loopback — openSubgroup FIRST_OBJECT (§9.4.2)', 
 });
 
 describe('MoqtConnection(18) loopback — onSubscribeClosed (§3.3.2 unsubscribe)', () => {
+  it.each([false, true])('notifies before waiting for resets and preserves cleanup if the callback throws (%s)', async (throws) => {
+    const { client, server, b, errors } = await connectedPair();
+    let requestId = -1n;
+    server.onSubscribe = (rid) => { requestId = rid; };
+    const pending = client.subscribeTrack(ns('live'), nm('vid'), { onObject: () => {} });
+    await flush();
+    await server.acceptSubscribe(requestId, 9n);
+    const sub = await pending;
+    await server.openSubgroup(9n, 1n, 0n);
+    let release!: () => void;
+    const resetting = new Promise<void>((resolve) => { release = resolve; });
+    const reset = vi.fn(() => resetting);
+    Object.assign(b, { resetSendStream: reset });
+    const notified: bigint[] = [];
+    server.onSubscribeClosed = (rid) => {
+      expect(server.session.getIncomingSubscription(rid)).toBeUndefined();
+      notified.push(rid);
+      if (throws) throw new Error('application callback failed');
+    };
+    await sub.unsubscribe();
+    await flush(); await flush();
+    expect(notified).toEqual([requestId]);
+    expect(reset).toHaveBeenCalledTimes(1);
+    release();
+    await flush(); await flush();
+    expect(server.session.state).toBe(SessionState.ESTABLISHED);
+    expect(errors).toEqual([]);
+  });
+
   it('fires onSubscribeClosed when the subscriber resets its SUBSCRIBE stream; cleans state, no error/close', async () => {
     const { client, server, errors } = await connectedPair();
 

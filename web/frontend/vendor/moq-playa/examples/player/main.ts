@@ -1,5 +1,5 @@
 /**
- * Player API example — A/V playback using @moqt/player with browser adapters.
+ * Player API example — A/V playback using @openmoq/player with browser adapters.
  *
  * Demonstrates the convenience facade: load()/play()/pause()/destroy()
  * with adapter factories for plug-and-play decode/render.
@@ -9,20 +9,18 @@
  *
  * Browser adapters handle: WebCodecs decode, Canvas rendering, audio scheduling.
  *
- * Compare with ../video/main.ts (588 lines of manual wiring).
- *
  * @see draft-ietf-moq-transport-16 §3 (Session)
  * @see draft-ietf-moq-msf-00 §5 (Catalog)
  * @see draft-ietf-moq-loc-01 §2.1 (video bitstream → VideoDecoder)
  * @see draft-ietf-moq-loc-01 §4.1 (audio independently decodable)
  */
 
-import { MoqtPlayer, PlayerErrorCode } from '@moqt/player';
-import { MoqtConnection } from '@moqt/webtransport';
-import { QlogTrace, varint } from '@moqt/transport';
-import { CATALOG_TRACK_NAME } from '@moqt/msf';
+import { MoqtPlayer, PlayerErrorCode, usesMsePath, buildCatalogSelection } from '@openmoq/player';
+import { MoqtConnection } from '@openmoq/webtransport';
+import { QlogTrace, varint } from '@openmoq/transport';
+import { CATALOG_TRACK_NAME } from '@openmoq/msf';
 import { log } from '../shared/log.js';
-import { namespace, namespaceArg, authority, warmStart, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
+import { namespaceArg as queryNamespaceArg, authority, warmStart, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { resolveRelayEndpoint, discoveredRelayUrl } from '../shared/relay-endpoint.js';
 import {
     AudioAlignedClock,
@@ -35,9 +33,14 @@ import {
     type CmafStartupGeometry,
     CmafAssembler,
     createWebTransport,
-} from '@moqt/browser';
+} from '@openmoq/browser';
 
-import type { PlayerStats, TTFFBreakdown } from '@moqt/player';
+import type { PlayerEventMap, PlayerStats, TTFFBreakdown, CatalogSelection, SelectionConfig } from '@openmoq/player';
+import type { CatalogTrack } from '@openmoq/msf';
+import { renderTrackMenus, playbackOwnerIsCurrent, selectionMenus, updateSelectionLink,
+    type PresentationChoice } from './selection-controls.js';
+import { TeardownBarrier, ViewRetuner, parseVideoAltGroup, waitForOutput } from './view-selection.js';
+import { readMsfLink, type PlayerMsfLink } from './msf-link.js';
 
 // ─── Settings Modal ──────────────────────────────────────────────────
 
@@ -61,6 +64,24 @@ function readCatalogParam(): { tracks: any[] } | undefined {
 /** Parsed catalog from URL param (if any). */
 const catalogFromUrl = readCatalogParam();
 
+// MSF URL in the page fragment (draft-ietf-moq-msf-01 §11.1; see msf-link.ts).
+// The fragment may hold a token: it is never logged. A malformed or
+// unsupported MSF URL refuses playback rather than falling back to ?ns=.
+let msfLink: PlayerMsfLink | undefined;
+let msfRefusal: string | undefined;
+try { msfLink = readMsfLink(window.location.hash, window.location.search); }
+catch (error) { msfRefusal = (error as Error).message; }
+// A fragment-only change does not load the page again by itself.
+window.addEventListener('hashchange', (event) => {
+    const oldHash = new URL(event.oldURL).hash;
+    const newHash = new URL(event.newURL).hash;
+    const oldMsf = /^#msf:/i.test(oldHash) ? oldHash : '';
+    const newMsf = /^#msf:/i.test(newHash) ? newHash : '';
+    if (oldMsf !== newMsf) window.location.reload();
+});
+
+const namespaceArg: string | readonly string[] = msfLink?.namespace ?? queryNamespaceArg;
+
 {
     const settingsBtn = document.getElementById('settings-btn')!;
     const backdrop = document.getElementById('settings-backdrop')!;
@@ -69,6 +90,7 @@ const catalogFromUrl = readCatalogParam();
     const sAuthority = document.getElementById('s-authority') as HTMLInputElement;
     const sWarmStart = document.getElementById('s-warm-start') as HTMLInputElement;
     const sHash = document.getElementById('s-hash') as HTMLInputElement;
+    const sAuthProfile = document.getElementById('s-auth-profile') as HTMLSelectElement;
     const sVersion = document.getElementById('s-version') as HTMLSelectElement;
     const sCatalog = document.getElementById('s-catalog') as HTMLTextAreaElement;
     const sLate = document.getElementById('s-late') as HTMLInputElement;
@@ -102,7 +124,10 @@ const catalogFromUrl = readCatalogParam();
     // Populate from current URL params
     function populateFields() {
         prefillUrlField();
-        sNs.value = params.get('ns') ?? 'live';
+        sNs.value = msfLink ? msfLink.namespace.join('/') : params.get('ns') ?? 'live';
+        // Shown, not editable: the MSF URL in the page fragment sets it.
+        sNs.disabled = msfLink !== undefined;
+        sAuthProfile.value = params.get('authProfile') === 'moqx-compat' ? 'moqx-compat' : 'cat4moq';
         sAuthority.value = params.get('authority') ?? '';
         sWarmStart.checked = params.get('warmStart') === '1';
         sHash.value = params.get('hash') ?? '';
@@ -149,7 +174,8 @@ const catalogFromUrl = readCatalogParam();
         const catalogJson = sCatalog.value.trim();
 
         if (url) newParams.set('url', url);
-        if (ns && ns !== 'live') newParams.set('ns', ns);
+        if (ns && ns !== 'live' && !sNs.disabled) newParams.set('ns', ns);
+        if (sAuthProfile.value !== 'cat4moq') newParams.set('authProfile', sAuthProfile.value);
         if (authorityValue) newParams.set('authority', authorityValue);
         if (sWarmStart.checked) newParams.set('warmStart', '1');
         if (hash) newParams.set('hash', hash);
@@ -170,7 +196,14 @@ const catalogFromUrl = readCatalogParam();
         }
 
         const qs = newParams.toString();
-        window.location.href = window.location.pathname + (qs ? '?' + qs : '');
+        const target = window.location.pathname + (qs ? '?' + qs : '');
+        if (window.location.hash) {
+            // Keep the MSF URL. With a fragment, assigning an unchanged URL would not load the page again.
+            history.pushState(null, '', target + window.location.hash);
+            window.location.reload();
+        } else {
+            window.location.href = target;
+        }
     });
 }
 
@@ -191,7 +224,6 @@ for (const evt of ['pause', 'play', 'playing', 'waiting', 'stalled', 'volumechan
         log(`[video] ${evt} t=${videoEl.currentTime.toFixed(2)} ready=${videoEl.readyState}${detail}`);
     });
 }
-const statsEl = document.getElementById('stats')!;
 const playerWrap = document.getElementById('player-wrap')!;
 const startBtn = document.getElementById('start') as HTMLButtonElement;
 const centerPlay = document.getElementById('center-play')!;
@@ -212,13 +244,22 @@ const sparkLatencyCanvas = document.getElementById('spark-latency') as HTMLCanva
 const sparkJitterVal = document.getElementById('spark-jitter-val')!;
 const sparkLatencyVal = document.getElementById('spark-latency-val')!;
 const videoTrackDropdown = document.getElementById('video-track-dropdown')!;
-const videoTrackBtn = document.getElementById('video-track-btn')!;
+const videoTrackBtn = document.getElementById('video-track-btn') as HTMLButtonElement;
 const videoTrackLabel = document.getElementById('video-track-label')!;
 const videoTrackMenu = document.getElementById('video-track-menu')!;
 const audioTrackDropdown = document.getElementById('audio-track-dropdown')!;
-const audioTrackBtn = document.getElementById('audio-track-btn')!;
+const audioTrackBtn = document.getElementById('audio-track-btn') as HTMLButtonElement;
 const audioTrackLabel = document.getElementById('audio-track-label')!;
 const audioTrackMenu = document.getElementById('audio-track-menu')!;
+const viewControl = document.getElementById('view-control')!;
+const viewSelect = document.getElementById('view-select') as HTMLSelectElement;
+const selectionStatus = document.getElementById('selection-status')!;
+const programControl = document.getElementById('program-control')!;
+const programSelect = document.getElementById('program-select') as HTMLSelectElement;
+let selectedPresentation: SelectionConfig | undefined;
+let selectedAudioLanguage: string | undefined;
+let catalogSelection: CatalogSelection | null = null;
+let pendingVideoSelection: object | null = null;
 
 let player: MoqtPlayer | null = null;
 /** Adapter handle for the current session (diagnostics + playback recovery). */
@@ -386,11 +427,11 @@ function stopSparklineLoop(): void { clearInterval(sparkIntervalId); }
 
 // ─── Player chrome (auto-hide, click-to-toggle, fullscreen) ─────────
 
-// LIVE Stop/Play semantics (NOT pause/resume): this is live media, so "pause"
+// Stop/Play starts a presentation anew. For live media, "pause"
 // via REQUEST_UPDATE forward:0 is wrong for the demo — the <video> element kept
 // draining its buffer, and resume stranded currentTime behind a buffered gap
 // (permanent stall). Stop now tears the player down (unsubscribe + close);
-// Play performs a fresh tune-in (connect → catalog → subscribe → live edge).
+// Play performs a fresh tune-in (connect → catalog → subscribe → play).
 let isPlaying = false;
 let transitioning = false; // double-click guard while start/stop is in flight
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -421,6 +462,7 @@ let reconnecting = false;     // a reconnect loop is in flight
 let reconnectCancelled = false; // user pressed Stop during a reconnect loop
 let retryCount = 0;
 let startupDiscovery: AbortController | null = null; // aborts endpoint discovery on Stop
+let startupTransport: AbortController | null = null;
 let playEpoch = 0;            // bumped by every stopPlayback(); a startPlayback()
                               // that observes a stale epoch must not touch state
 
@@ -438,6 +480,14 @@ function noteMediaArrival(): void {
     sinceMediaMs: lastMediaMs === 0 ? null : Math.round(performance.now() - lastMediaMs),
 });
 
+/** Startup failure retains retry policy and the epoch its own cleanup retired. */
+class PlaybackStartFailure extends Error {
+    cleanupEpoch: number | null = null;
+    constructor(message: string, readonly retryable: boolean, options?: ErrorOptions) {
+        super(message, options);
+    }
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
     return Promise.race([
         p,
@@ -449,6 +499,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 async function reconnect(reason: string): Promise<void> {
     if (reconnecting || transitioning || !isPlaying) return;
     reconnecting = true;
+    refreshTrackSelector();
     reconnectCancelled = false;
     log(`⚠ ${reason} — reconnecting...`);
     try {
@@ -460,22 +511,37 @@ async function reconnect(reason: string): Promise<void> {
             log(`Reconnect attempt ${retryCount + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay / 1000}s...`);
             await new Promise((r) => setTimeout(r, delay));
             if (reconnectCancelled) break;
+            const attemptEpoch = playEpoch;
             try {
                 transitioning = true;
                 loadingSpinner.style.display = '';
                 await withTimeout(startPlayback(), START_ATTEMPT_TIMEOUT_MS, 'tune-in');
-                if (reconnectCancelled) {
-                    // User pressed Stop while this attempt was in flight — honor it.
-                    try { await stopPlayback(); } catch { /* best effort */ }
+                if (reconnectCancelled || !isPlaying) {
+                    // A stale completion cannot stop a newer user-owned session.
+                    if (playEpoch === attemptEpoch) {
+                        try { await stopPlayback(); } catch { /* best effort */ }
+                    }
                     return;
                 }
                 log('Reconnected.');
                 return; // success — retry budget resets after sustained healthy media
             } catch (err) {
+                if (err instanceof PlaybackStartFailure) {
+                    if (err.cleanupEpoch === null || err.cleanupEpoch !== playEpoch || player !== null) return;
+                } else if (playEpoch !== attemptEpoch) return;
                 retryCount++;
                 log(`Reconnect failed: ${(err as Error).message}`);
-                // Clean up any half-started state before the next attempt.
-                try { await stopPlayback(); } catch { /* best effort */ }
+                if (err instanceof PlaybackStartFailure) {
+                    if (!err.retryable) {
+                        // A new session does not override catalog refusal/retry advice.
+                        log('Startup refused — press play to try again manually.');
+                        centerPlay.style.display = '';
+                        return;
+                    }
+                } else {
+                    // A local timeout still owns its unfinished attempt.
+                    try { await stopPlayback(); } catch { /* best effort */ }
+                }
             } finally {
                 transitioning = false;
                 loadingSpinner.style.display = 'none';
@@ -487,6 +553,7 @@ async function reconnect(reason: string): Promise<void> {
         }
     } finally {
         reconnecting = false;
+        refreshTrackSelector();
     }
 }
 
@@ -613,7 +680,8 @@ function setControlIcon(playing: boolean) {
  * `player.destroy()` unsubscribes everything and (for player-owned connections)
  * closes the session; the `?fetchCatalog=1` external connection is closed here.
  */
-async function stopPlayback(): Promise<void> {
+const teardownBarrier = new TeardownBarrier();
+async function stopPlayback(strict = false): Promise<void> {
     // Immediate visual stop FIRST — never let the element drain its buffer.
     videoEl.pause();
     renderer?.stop();
@@ -623,9 +691,19 @@ async function stopPlayback(): Promise<void> {
     playEpoch++;     // invalidate any in-flight startPlayback() attempt
     startupDiscovery?.abort(new Error('playback stopped'));
     startupDiscovery = null;
+    startupTransport?.abort(new Error('playback stopped'));
+    startupTransport = null;
 
     const p = player;
+    const oldExternalConnection = externalConnection;
     player = null;
+    catalogSelection = null;
+    selectionStatus.textContent = '';
+    pendingVideoSelection = null;
+    refreshTrackSelector();
+    externalConnection = null;
+    renderer = null;
+    mediaSourceRef = null;
     (window as any).__player = null;
     isPlaying = false;
     setControlIcon(false);
@@ -633,21 +711,61 @@ async function stopPlayback(): Promise<void> {
     showPlayerControls();
     if (hideTimer) clearTimeout(hideTimer);
 
+    if (p || oldExternalConnection) {
+        void teardownBarrier.run(async () => {
+            const failures: unknown[] = [];
+            try { await p?.destroy(); } catch (err) { failures.push(err); }
+            try { await oldExternalConnection?.close(); } catch (err) { failures.push(err); }
+            if (failures.length) throw new AggregateError(failures, 'Player teardown failed');
+        }).catch(() => {});
+    }
     try {
-        await p?.destroy(); // unsubscribes; closes player-owned connection; MSE detached
+        await teardownBarrier.wait();
+        log('Stopped. Press play to start the selected presentation anew.');
     } catch (err) {
-        log(`stop: destroy error (ignored): ${(err as Error).message}`);
+        log(`stop: ${(err as Error).message}`);
+        if (strict) throw err;
     }
-    if (externalConnection) {
-        try { await externalConnection.close(); } catch { /* already closed */ }
-        externalConnection = null;
-    }
-    renderer = null;
-    log('Stopped. Press play to tune back in at the live edge.');
+}
+
+const viewRetuner = new ViewRetuner<PresentationChoice>({
+    stop: () => stopPlayback(true),
+    start: async (choice, signal) => {
+        selectedPresentation = choice.selection;
+        if (choice.language) selectedAudioLanguage = choice.language;
+        await startPlayback(signal);
+    },
+}, 15_000, (a, b) => a.key === b.key);
+
+function retunePresentation(p: MoqtPlayer, epoch: number, choice: PresentationChoice, choices: readonly PresentationChoice[]): void {
+    if (!playbackOwnerIsCurrent(p, epoch, player, playEpoch) || selectionBusy() || choice.active) return;
+    transitioning = true;
+    refreshTrackSelector();
+    loadingSpinner.style.display = '';
+    log(`Start selected presentation anew: ${choice.label}`);
+    void viewRetuner.change(choice, choices, choices.find(item => item.active)).then(changed => {
+        if (changed) {
+            updateSelectionLink(params, choice.selection);
+            const url = new URL(location.href);
+            updateSelectionLink(url.searchParams, choice.selection);
+            history.replaceState(null, '', url);
+        }
+    }).catch((error: Error) => {
+        log(`Presentation restart failed: ${error.message}`);
+    }).finally(() => {
+        transitioning = false;
+        loadingSpinner.style.display = 'none';
+        if (!isPlaying) centerPlay.style.display = '';
+        refreshTrackSelector();
+    });
 }
 
 /** Stop ⇄ fresh-tune-in toggle, guarded against double clicks. */
 async function toggleStopPlay(): Promise<void> {
+    if (viewRetuner.busy) {
+        viewRetuner.cancel();
+        return;
+    }
     // A user action overrides any in-flight auto-reconnect loop — checked BEFORE
     // the transition guard, because the loop's own stop/start phases set
     // `transitioning` and a Stop click during them must still cancel.
@@ -658,10 +776,14 @@ async function toggleStopPlay(): Promise<void> {
     }
     if (transitioning) return;
     transitioning = true;
+    let actionEpoch = playEpoch;
+    refreshTrackSelector();
     pauseBtn.disabled = true;
     try {
         if (isPlaying) {
-            await stopPlayback();
+            const stopped = stopPlayback();
+            actionEpoch = playEpoch;
+            await stopped;
         } else {
             retryCount = 0; // a manual play starts with a fresh retry budget
             flashCenter('play');
@@ -669,12 +791,21 @@ async function toggleStopPlay(): Promise<void> {
             await startPlayback();
         }
     } catch (err) {
+        if (err instanceof PlaybackStartFailure && err.cleanupEpoch !== null) actionEpoch = err.cleanupEpoch;
+        if (playEpoch !== actionEpoch) return;
         log(`Fatal: ${(err as Error).message}`);
         console.error(err);
         loadingSpinner.style.display = 'none';
     } finally {
-        transitioning = false;
-        pauseBtn.disabled = false;
+        if (playEpoch === actionEpoch) {
+            transitioning = false;
+            pauseBtn.disabled = false;
+            refreshTrackSelector();
+            if (playEpoch === actionEpoch && !reconnecting && !viewRetuner.busy) {
+                if (isPlaying) centerPlay.style.display = 'none';
+                else if (player === null && startupTransport === null) centerPlay.style.display = '';
+            }
+        }
     }
 }
 
@@ -948,13 +1079,18 @@ function renderPipelineBar(s: PlayerStats): string {
  * Demo-quality: assumes JSON (MSF) catalog; would need parseCatalogAuto
  * for CF01-encoded catalogs.
  */
-async function prefetchCatalogViaFetch(relayUrl: string): Promise<{
+async function prefetchCatalogViaFetch(relayUrl: string, signal: AbortSignal): Promise<{
     connection: InstanceType<typeof MoqtConnection>;
     catalog: { tracks: any[] };
 }> {
     log('FETCH-catalog mode: pre-fetching catalog (no SUBSCRIBE)...');
-    const transport = await createWebTransport({ ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) })(relayUrl);
+    const transport = await createWebTransport({ signal, ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) })(relayUrl);
+    if (signal.aborted) {
+        transport.close();
+        signal.throwIfAborted();
+    }
     const connection = new MoqtConnection(draftVersion);
+    externalConnection = connection;
 
     const enc = new TextEncoder();
     const dec = new TextDecoder();
@@ -963,10 +1099,10 @@ async function prefetchCatalogViaFetch(relayUrl: string): Promise<{
         : namespaceArg;
     const nsBytes = nsFields.map((s) => enc.encode(s));
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let aborted: (() => void) | undefined;
     const catalogPromise = new Promise<{ tracks: any[] }>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('FETCH catalog timeout (10s)')), 10_000);
         connection.onObject = (_streamId, obj) => {
-            clearTimeout(timer);
             if (obj.kind === 'gap') { reject(new Error('FETCH returned gap — catalog not in cache')); return; }
             if (!obj.payload || obj.payload.byteLength === 0) { reject(new Error('FETCH returned empty payload')); return; }
             try {
@@ -976,28 +1112,88 @@ async function prefetchCatalogViaFetch(relayUrl: string): Promise<{
             } catch (err) { reject(err instanceof Error ? err : new Error(String(err))); }
         };
     });
-
-    await connection.connect(transport, {
-        maxRequestId: varint(100),
-        ...(authority ? { authority } : {}),
+    void catalogPromise.catch(() => {});
+    const interrupted = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('FETCH catalog timeout (10s)')), 10_000);
+        aborted = () => reject(signal.reason);
+        signal.addEventListener('abort', aborted, { once: true });
+        if (signal.aborted) aborted();
     });
-    const reqId = await connection.fetch(nsBytes, enc.encode(CATALOG_TRACK_NAME), {
-        startGroup: varint(0n), startObject: varint(0n),
-        endGroup: varint(0n), endObject: varint(0n),
-    });
-    log(`FETCH catalog: reqId=${reqId} group=0 object=0`);
-
-    const catalog = await catalogPromise;
-    log(`FETCH'd catalog: ${catalog.tracks.length} tracks`);
-    return { connection, catalog };
+    try {
+        return await Promise.race([(async () => {
+            await connection.connect(transport, {
+                maxRequestId: varint(100),
+                ...(authority ? { authority } : {}),
+            });
+            signal.throwIfAborted();
+            const reqId = await connection.fetch(nsBytes, enc.encode(msfLink?.catalogTrackName ?? CATALOG_TRACK_NAME), {
+                startGroup: varint(0n), startObject: varint(0n),
+                endGroup: varint(0n), endObject: varint(0n),
+            });
+            signal.throwIfAborted();
+            log(`FETCH catalog: reqId=${reqId} group=0 object=0`);
+            const catalog = await catalogPromise;
+            log(`FETCH'd catalog: ${catalog.tracks.length} tracks`);
+            return { connection, catalog };
+        })(), interrupted]);
+    } catch (error) {
+        // Stop may already own this connection's teardown.
+        if (externalConnection === connection) {
+            externalConnection = null;
+            await connection.close();
+        }
+        throw error;
+    } finally {
+        clearTimeout(timer);
+        if (aborted) signal.removeEventListener('abort', aborted);
+        delete connection.onObject;
+    }
 }
 
 /** Fresh tune-in: connect → catalog → subscribe → play. Re-invokable after stopPlayback(). */
-async function startPlayback(): Promise<void> {
+async function startPlayback(outputSignal?: AbortSignal): Promise<void> {
+    const epoch = playEpoch;
+    await teardownBarrier.wait();
+    if (epoch !== playEpoch || outputSignal?.aborted) return;
+    const transportAbort = new AbortController();
+    const abortTransport = () => transportAbort.abort(outputSignal?.reason);
+    startupTransport = transportAbort;
+    outputSignal?.addEventListener('abort', abortTransport, { once: true });
+    try {
+        await startPlaybackAttempt(epoch, transportAbort, outputSignal);
+    } catch (error) {
+        let failure: PlaybackStartFailure;
+        if (error instanceof PlaybackStartFailure) failure = error;
+        else {
+            let message = 'Playback startup failed';
+            try {
+                const detail = (error as { readonly message?: unknown } | null)?.message;
+                if (typeof detail === 'string') message = detail;
+            } catch { /* A foreign error cannot prevent owned cleanup. */ }
+            failure = new PlaybackStartFailure(message, true, { cause: error });
+        }
+        if (epoch === playEpoch && startupTransport === transportAbort) {
+            const cleanup = stopPlayback(true);
+            const stoppedEpoch = playEpoch;
+            try { await cleanup; }
+            catch (cleanupError) { log(`Startup cleanup failed: ${(cleanupError as Error).message}`); }
+            if (playEpoch === stoppedEpoch && player === null && startupTransport === null) {
+                failure.cleanupEpoch = stoppedEpoch;
+            }
+        }
+        throw failure;
+    } finally {
+        outputSignal?.removeEventListener('abort', abortTransport);
+    }
+}
+
+async function startPlaybackAttempt(epoch: number, transportAbort: AbortController, outputSignal?: AbortSignal): Promise<void> {
+    const legacyAltGroup = selectedPresentation === undefined ? parseVideoAltGroup(params.get('altGroup')) : undefined;
+    const selection = selectedPresentation ?? (legacyAltGroup !== undefined ? { videoAltGroup: legacyAltGroup } : undefined);
+    if (msfRefusal !== undefined) throw new PlaybackStartFailure(msfRefusal, false);
     // Stale-attempt token: a reconnect attempt that times out (withTimeout) keeps
     // running underneath — the loop's cleanup stopPlayback() bumps playEpoch, and
     // this attempt must then bail without mutating player/UI state.
-    const epoch = playEpoch;
     // One latch per session; both adapter factories below close over it.
     const latch = newStartupLatch();
     const { ctx: audioCtx, clock: audioClock } = ensureAudio();
@@ -1006,7 +1202,7 @@ async function startPlayback(): Promise<void> {
     // the shared discovery probes the page host's common endpoint paths.
     // The consumer is tied to this startup attempt: Stop aborts it (which
     // closes any connecting probe transport once no consumer remains).
-    const discovery = new AbortController();
+    const discovery = transportAbort;
     startupDiscovery = discovery;
     let relayUrl: string;
     try {
@@ -1017,7 +1213,7 @@ async function startPlayback(): Promise<void> {
         log(`Endpoint discovery failed: ${(err as Error).message}`);
         isPlaying = false;
         setControlIcon(false);
-        return;
+        throw err;
     } finally {
         // Identity-safe: a stale attempt must not clear a successor's
         // controller (Stop nulls the slot itself when it aborts).
@@ -1027,6 +1223,10 @@ async function startPlayback(): Promise<void> {
 
     log(`Relay: ${relayUrl}`);
     log(`Namespace: ${Array.isArray(namespaceArg) ? `[${namespaceArg.map(f => `"${f}"`).join(', ')}]` : namespaceArg}`);
+    if (msfLink) {
+        log(`MSF URL: track "${msfLink.catalogTrackName}"${msfLink.authorization ? ', c4m token' : ''}`);
+        for (const note of msfLink.notes) log(`MSF URL: ${note}`);
+    }
     if (authority) log(`Authority: ${authority}`);
     if (warmStart) log('Warm start: joining FETCH for the current group (live LOC)');
     if (catalogFromUrl) log(`Catalog: injected (${catalogFromUrl.tracks.length} tracks)`);
@@ -1036,7 +1236,8 @@ async function startPlayback(): Promise<void> {
     // These wrap browser APIs behind the player's swappable interfaces.
     // CommandDispatcher routes pipeline decoder commands to them.
 
-    renderer = new CanvasRenderer(canvas, { clock: audioClock });
+    const attemptRenderer = new CanvasRenderer(canvas, { clock: audioClock });
+    renderer = attemptRenderer;
 
     // ── Create player with adapter factories ─────────────────────────
     // The player internally creates these after catalog arrives (so it
@@ -1070,7 +1271,11 @@ async function startPlayback(): Promise<void> {
     // Lets a standard/object-url control carry the same disableRemotePlayback
     // flag that managed always sets, so that flag is not a hidden variable.
     const mseRemote = pickParam('mseremote', ['auto', 'disabled'] as const, 'auto');
-    // DIAGNOSTIC: `legacy` restores pre-RED5DEV-2315 per-track zero-basing, which
+    // ?locmaf=mse|frame — how LOCMAF tracks are consumed (draft-einarsson-moq-locmaf-01
+    // §16): reconstructed into CMAF chunks for MSE (default), or sliced into
+    // coded frames for the WebCodecs decoders, the same sink LOC tracks use.
+    const locmafDecoding = pickParam('locmaf', ['mse', 'frame'] as const, 'mse');
+    // DIAGNOSTIC: `legacy` restores the earlier per-track zero-basing, which
     // maps both tracks to 0 and erases the publisher's real A/V offset. It is
     // knowingly incorrect and exists only to compare startup geometry in one
     // build. Production is always `shared`.
@@ -1082,13 +1287,11 @@ async function startPlayback(): Promise<void> {
     // the connect handshake AND the catalog SUBSCRIBE.
     let prefetched: { connection: InstanceType<typeof MoqtConnection>; catalog: { tracks: any[] } } | null = null;
     if (params.get('fetchCatalog') === '1' && !catalogFromUrl) {
-        prefetched = await prefetchCatalogViaFetch(relayUrl);
+        prefetched = await prefetchCatalogViaFetch(relayUrl, transportAbort.signal);
         if (epoch !== playEpoch) {
-            // Superseded (timeout/stop) while prefetching — leave state alone.
-            try { await prefetched.connection.close(); } catch { /* already closed */ }
+            // Stop already owns the registered preflight connection.
             return;
         }
-        externalConnection = prefetched.connection; // closed by stopPlayback()
     }
 
     // ?res=720 → quality controller picks the matching track at startup
@@ -1099,9 +1302,12 @@ async function startPlayback(): Promise<void> {
     const videoConstraints = resHeight > 0
         ? { maxHeight: resHeight } : undefined;
 
-    player = new MoqtPlayer({
+    const p = new MoqtPlayer({
+        publisherWaitMs: 20_000,
         url: relayUrl,
         namespace: namespaceArg,
+        ...(msfLink ? { catalogTrackName: msfLink.catalogTrackName } : {}),
+        ...(msfLink?.authorization ? { authorization: msfLink.authorization } : {}),
         ...(authority ? { authority } : {}),
         ...(warmStart ? { warmStartCurrentGroup: true } : {}),
         ...(catalogBootstrap ? { catalogBootstrap } : {}),
@@ -1110,15 +1316,19 @@ async function startPlayback(): Promise<void> {
         ...(draftVersion ? { draftVersion } : {}),
         clock: audioClock,
         ...(videoConstraints ? { videoConstraints } : {}),
+        ...(selection ? { selection } : {}),
+        ...(selectedAudioLanguage ? { audioLanguages: [selectedAudioLanguage] } : {}),
         ...(catalogFromUrl ? { catalog: catalogFromUrl } : {}),
         ...(prefetched ? { catalog: prefetched.catalog, connection: prefetched.connection } : {}),
         ...(lateMs ? { lateFrameThresholdMs: lateMs } : {}),
         ...(gapMs ? { gapTimeoutMs: gapMs } : {}),
-        createTransport: createWebTransport({ ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) }),
+        ...(locmafDecoding !== 'mse' ? { locmafDecoding } : {}),
+        createTransport: createWebTransport({ signal: transportAbort.signal,
+            ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) }),
         createConnection: () => new MoqtConnection(draftVersion),
         createVideoDecoder: () => new WebCodecsVideoDecoder({ preferSoftwareDecoder }),
         createAudioDecoder: () => new WebCodecsAudioDecoder(),
-        createRenderer: () => renderer!,
+        createRenderer: () => attemptRenderer,
         // Delay 0: the shared playout cushion is applied upstream by the
         // CommandDispatcher (delay unification) — no independent audio delay.
         createAudioOutput: () => new WebAudioOutput(audioCtx, undefined, 0, audioClock),
@@ -1129,10 +1339,12 @@ async function startPlayback(): Promise<void> {
             // ?gapjump=<ms> overrides the buffered-hole gap-jump wait
             // (0 disables) for A/B against hole-carrying streams.
             const gapJumpParam = params.get('gapjump');
+            const licenseUrl = params.get('license');
             const ms: MseMediaSource = new MseMediaSource(videoEl, {
                 mseImplementation: mseImpl,
                 mseAttachment: mseAttach,
                 ...(gapJumpParam !== null ? { gapJumpMs: Number(gapJumpParam) } : {}),
+                ...(licenseUrl ? { drmConfig: { licenseUrl } } : {}),
             });
             ms.debug = mseDebug;
             mediaSourceRef = ms;
@@ -1173,15 +1385,46 @@ async function startPlayback(): Promise<void> {
         },
         onQlogEvent: (e) => trace?.record(e),
     });
+    if (outputSignal?.aborted) transportAbort.abort(outputSignal.reason);
+    player = p;
+    let starting = true;
+    let startupError: PlaybackStartFailure | undefined;
+    let rejectStartup!: (error: PlaybackStartFailure) => void;
+    let retireStartup!: () => void;
+    const startupFailure = new Promise<void>((resolve, reject) => { retireStartup = resolve; rejectStartup = reject; });
+    void startupFailure.catch(() => {});
+    const wakeStoppedStartup = () => {
+        if (epoch !== playEpoch) {
+            retireStartup();
+        } else {
+            startupError ??= new PlaybackStartFailure('Playback startup cancelled', false,
+                { cause: transportAbort.signal.reason });
+            rejectStartup(startupError);
+        }
+    };
+    transportAbort.signal.addEventListener('abort', wakeStoppedStartup, { once: true });
+    if (transportAbort.signal.aborted) wakeStoppedStartup();
+    const on = <K extends keyof PlayerEventMap>(type: K, listener: (event: PlayerEventMap[K]) => void) =>
+        p.on(type, event => { if (playbackOwnerIsCurrent(p, epoch, player, playEpoch)) listener(event); });
+    const applySurface = (track: CatalogTrack) => {
+        cmafActive = usesMsePath(track.packaging, locmafDecoding);
+        canvas.style.display = cmafActive ? 'none' : 'block';
+        videoEl.hidden = !cmafActive;
+        videoEl.style.display = cmafActive ? 'block' : 'none';
+        if (track.role === 'video') {
+            canvas.width = track.width ?? 1920;
+            canvas.height = track.height ?? 1080;
+        }
+    };
 
     // ── Wire player events ──────────────────────────────────────────
 
-    player.on('session_connecting', (e) => log(`Connecting to ${e.url}...`));
-    player.on('session_established', () => log('Session established.'));
-    player.on('session_goaway', (e) => log(`GOAWAY: ${e.newSessionUri ?? 'no URI'}`));
-    player.on('session_closed', (e) => log(`Closed: ${e.reason ?? 'clean'}`));
-    player.on('session_error', (e) => log(`Error: ${e.error.message}`));
-    player.on('error', (e) => {
+    on('session_connecting', (e) => log(`Connecting to ${e.url}...`));
+    on('session_established', () => log('Session established.'));
+    on('session_goaway', (e) => log(`GOAWAY: ${e.newSessionUri ?? 'no URI'}`));
+    on('session_closed', (e) => log(`Closed: ${e.reason ?? 'clean'}`));
+    on('session_error', (e) => log(`Error: ${e.error.message}`));
+    on('error', (e) => {
         const err = e.error;
         log(`[ErrorTaxonomy] ${err.severity}/${err.source} code=0x${err.code.toString(16)}: ${err.message}`);
         // Fatal connection loss → same Stop + fresh-tune-in lifecycle as the
@@ -1190,13 +1433,21 @@ async function startPlayback(): Promise<void> {
         // MEDIA_ELEMENT_WEDGED (fatal/decoder): Safari froze the <video>
         // element beyond the MSE adapter's nudge ladder — only a fresh
         // tune-in rebuilds the MediaSource, so it takes the same path.
-        if (err.severity === 'fatal'
-            && (err.source === 'connection' || err.code === PlayerErrorCode.MEDIA_ELEMENT_WEDGED)) {
+        if (err.severity !== 'fatal' || !playbackOwnerIsCurrent(p, epoch, player, playEpoch)) return;
+        const retryable = err.source === 'connection' || err.code === PlayerErrorCode.MEDIA_ELEMENT_WEDGED;
+        if (starting) {
+            startupError ??= new PlaybackStartFailure(err.message, retryable, { cause: err });
+            rejectStartup(startupError);
+        } else if (retryable) {
             void reconnect(`Fatal ${err.source} error (0x${err.code.toString(16)})`);
+        } else {
+            // Fatal catalog refusal is a failed session, not an automatic retune.
+            void stopPlayback().catch(error => log(`Playback cleanup failed: ${(error as Error).message}`));
         }
     });
 
-    player.on('catalog_received', (e) => {
+    on('catalog_received', (e) => {
+        catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         log(`Catalog: ${e.catalog.tracks.length} tracks`);
         for (const t of e.catalog.tracks) {
             const parts: string[] = [t.name];
@@ -1206,57 +1457,54 @@ async function startPlayback(): Promise<void> {
             log(`  ${parts.join(' | ')}`);
         }
 
-        // Detect packaging: CMAF uses <video> element, LOC uses <canvas>
-        const hasCmaf = e.catalog.tracks.some(t => t.packaging === 'cmaf');
-        cmafActive = hasCmaf; // gates unexpected-pause recovery to the <video> sink
-        if (hasCmaf) {
-            canvas.style.display = 'none';
-            videoEl.hidden = false;
-            videoEl.style.display = 'block';
-            log('  [CMAF mode — using MSE/<video>]');
-        }
-
-        // Size canvas to video dimensions from catalog
-        const videoTrack = e.catalog.tracks.find(t => t.role === 'video');
-        if (videoTrack) {
-            canvas.width = videoTrack.width ?? 1920;
-            canvas.height = videoTrack.height ?? 1080;
-        }
-
         // Populate track selector after subscriptions are set up (next microtask)
-        setTimeout(() => { if (player) buildTrackSelector(player); }, 0);
+        setTimeout(() => { if (playbackOwnerIsCurrent(p, epoch, player, playEpoch)) buildTrackSelector(p); }, 0);
     });
 
-    player.on('catalog_updated', () => log('Catalog updated (delta).'));
+    on('catalog_updated', (e) => {
+        catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
+        buildTrackSelector(p);
+        log('Catalog updated (delta).');
+    });
 
-    player.on('track_subscribed', (e) => {
+    on('selection_changed', (e) => {
+        if (e.catalog) catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
+        const adopted = selectionMenus(catalogSelection, e.selection);
+        const track = adopted.adoptedVideo ?? adopted.adoptedAudio;
+        if (track) applySurface(track.track);
+        buildTrackSelector(p);
+    });
+
+    on('track_subscribed', (e) => {
+        buildTrackSelector(p);
         log(`Subscribed: ${e.trackName} (${e.mediaType}, reqId=${e.requestId})`);
     });
 
     // Rendering lifecycle events from the CanvasRenderer
-    player.on('first_frame', () => log('First video frame rendered!'));
-    player.on('stall', (e) => log(`Stall detected: ${e.durationMs.toFixed(0)}ms${e.cause ? ` (${e.cause})` : ''}`));
-    player.on('gap_jump', (e) => log(
+    on('first_frame', () => log('First video frame rendered!'));
+    on('stall', (e) => log(`Stall detected: ${e.durationMs.toFixed(0)}ms${e.cause ? ` (${e.cause})` : ''}`));
+    on('gap_jump', (e) => log(
         `Gap-jump: skipped ${e.holeSec.toFixed(2)}s hole ${e.from.toFixed(2)}s -> ${e.to.toFixed(2)}s (waited ${e.waitedMs.toFixed(0)}ms)`));
 
     // Playback events from the pipeline
-    player.on('gap_detected', (e) => log(`Gap: ${e.mediaType} group=${e.groupId}`));
-    player.on('skip_forward', (e) => log(`Skip: ${e.mediaType} ${e.fromGroupId}->${e.toGroupId}`));
-    player.on('track_ended', (e) => log(`Track ended: ${e.mediaType}`));
-    player.on('keyframe_waiting', (e) => log(`Keyframe waiting: ${e.mediaType} group=${e.groupId}`));
-    player.on('recovery_action', (e) => log(`Recovery: ${e.action.type}`));
+    on('gap_detected', (e) => log(`Gap: ${e.mediaType} group=${e.groupId}`));
+    on('skip_forward', (e) => log(`Skip: ${e.mediaType} ${e.fromGroupId}->${e.toGroupId}`));
+    on('track_ended', (e) => log(`Track ended: ${e.mediaType}`));
+    on('keyframe_waiting', (e) => log(`Keyframe waiting: ${e.mediaType} group=${e.groupId}`));
+    on('recovery_action', (e) => log(`Recovery: ${e.action.type}`));
 
-    player.on('state_changed', (e) => log(`State: ${e.from} -> ${e.to}`));
-    player.on('quality_switched', (e) => {
+    on('state_changed', (e) => { log(`State: ${e.from} -> ${e.to}`); buildTrackSelector(p); });
+    on('quality_switched', (e) => {
         log(`Quality: ${e.fromTrackName} -> ${e.toTrackName} (${e.reason})`);
-        if (player) buildTrackSelector(player);
+        buildTrackSelector(p);
     });
 
     // Collect jitter + latency for sparkline graphs
-    player.on('media_object', (e) => {
+    on('media_object', (e) => {
         // Liveness watchdog: ANY media object (audio included) proves the data
         // path is alive — stamp before the video-only sparkline filter.
-        noteMediaArrival();
+        const adopted = selectionMenus(catalogSelection, p.selection);
+        if (adopted.adoptedVideo?.track.isLive || adopted.adoptedAudio?.track.isLive) noteMediaArrival();
         if (e.mediaType !== 'video' || e.kind !== 'data') return;
         const nowMs = performance.now();
 
@@ -1283,29 +1531,46 @@ async function startPlayback(): Promise<void> {
     // Expose player on window for console inspection (dev only)
     (window as any).__player = player;
 
-    const p = player; // local ref: the global may be swapped while load() is in flight
-    await p.load();
-    if (epoch !== playEpoch) {
-        // This attempt was timed out / cancelled while load() was pending. The
-        // reconnect loop (or a user Stop) has already torn down and moved on —
-        // a late completion must not resurrect old player/UI state.
-        try { await p.destroy(); } catch { /* best effort */ }
-        return;
+    const output = outputSignal ? waitForOutput(p, outputSignal,
+        () => selectionMenus(catalogSelection, p.selection).hasVideo,
+        () => playbackOwnerIsCurrent(p, epoch, player, playEpoch)) : undefined;
+    void output?.promise.catch(() => {});
+    try {
+        if (epoch !== playEpoch) return;
+        if (transportAbort.signal.aborted) wakeStoppedStartup();
+        if (startupError) throw startupError;
+        await Promise.race([p.load(), startupFailure]);
+        if (transportAbort.signal.aborted) wakeStoppedStartup();
+        if (startupError) throw startupError;
+        if (epoch !== playEpoch) {
+            // A late completion must not resurrect a stopped player.
+            return;
+        }
+        // The MSE adapter owns startup positioning and playback.
+        p.play();
+        if (startupError) throw startupError;
+        attemptRenderer.start();
+        const started = await Promise.race([output?.promise ?? Promise.resolve(undefined), startupFailure]);
+        if (startupError) throw startupError;
+        if (epoch !== playEpoch) return;
+        if (started === 'audio-accepted') {
+            selectionStatus.textContent = 'Audio selection accepted; output not verified.';
+            log(selectionStatus.textContent);
+        }
+
+        loadingSpinner.style.display = 'none';
+        controls.style.display = '';
+        isPlaying = true;
+        setControlIcon(true);
+        showPlayerControls();
+    } catch (error) {
+        // A fatal event retains its policy even if load subsequently rejects.
+        throw startupError ?? error;
+    } finally {
+        starting = false;
+        transportAbort.signal.removeEventListener('abort', wakeStoppedStartup);
+        output?.dispose();
     }
-    // play() declares playback intent; the MSE adapter owns the startup
-    // positioning/play sequence from there. A second videoEl.play() here would
-    // be a competing owner that can play into an unresolved startup seek.
-    p.play();
-
-    // Start the rendering loop (rAF-driven frame presentation)
-    renderer.start();
-
-    // Show controls, hide spinner; reflect playing state on the Stop/Play control.
-    loadingSpinner.style.display = 'none';
-    controls.style.display = '';
-    isPlaying = true;
-    setControlIcon(true);
-    showPlayerControls();
 }
 
 // ─── Track Dropdowns ─────────────────────────────────────────────────
@@ -1317,105 +1582,42 @@ document.addEventListener('click', (e) => {
 });
 videoTrackBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (videoTrackBtn.disabled) return;
     audioTrackDropdown.classList.remove('open');
     videoTrackDropdown.classList.toggle('open');
 });
 audioTrackBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (audioTrackBtn.disabled) return;
     videoTrackDropdown.classList.remove('open');
     audioTrackDropdown.classList.toggle('open');
 });
 
-function buildTrackSelector(p: MoqtPlayer): void {
-    const videoTracks = p.availableVideoTracks;
-    const currentRes = p.stats.currentResolution;
+function selectionBusy(): boolean {
+    return transitioning || reconnecting || viewRetuner.busy || pendingVideoSelection !== null;
+}
 
-    // Video dropdown
-    if (videoTracks.length > 0) {
-        videoTrackDropdown.classList.add('visible');
+function refreshTrackSelector(): void { buildTrackSelector(player); }
 
-        // Find current
-        const current = videoTracks.find(t =>
-            currentRes && t.width === currentRes.width && t.height === currentRes.height,
-        ) ?? videoTracks[0];
-
-        // Button label: current resolution
-        const label = current?.width && current?.height
-            ? `${current.height}p`
-            : 'Video';
-        videoTrackLabel.innerHTML = label +
-            (videoTracks.length > 1 ? '' : '');
-
-        // Hide chevron if only one track
-        const chevron = videoTrackBtn.querySelector('.chevron') as HTMLElement;
-        if (chevron) chevron.style.display = videoTracks.length > 1 ? '' : 'none';
-
-        // Build menu
-        videoTrackMenu.innerHTML = '';
-        for (const t of videoTracks) {
-            const item = document.createElement('div');
-            item.className = 'track-dropdown-item';
-            if (current && t.name === current.name) item.classList.add('active');
-
-            const nameSpan = document.createElement('span');
-            nameSpan.textContent = t.width && t.height ? `${t.width}x${t.height}` : t.name;
-
-            const detailSpan = document.createElement('span');
-            detailSpan.className = 'item-detail';
-            detailSpan.textContent = t.bitrate ? `${(t.bitrate / 1000).toFixed(0)}k` : '';
-
-            item.appendChild(nameSpan);
-            item.appendChild(detailSpan);
-
-            item.addEventListener('click', (e) => {
-                e.stopPropagation();
-                videoTrackDropdown.classList.remove('open');
-                p.selectVideoTrack(t.name).then(() => {
-                    log(`Switched to ${t.name}`);
-                }).catch((err: Error) => {
-                    log(`Switch failed: ${err.message}`);
-                });
+function buildTrackSelector(p: MoqtPlayer | null): void {
+    const epoch = playEpoch;
+    renderTrackMenus(p, { programControl, programSelect, videoTrackDropdown, videoTrackBtn, videoTrackLabel, videoTrackMenu,
+        audioTrackDropdown, audioTrackBtn, audioTrackLabel, audioTrackMenu, viewControl, viewSelect }, catalogSelection, {
+        retune: (choice, choices) => { if (p) retunePresentation(p, epoch, choice, choices); },
+        video: reference => {
+            if (!p || !playbackOwnerIsCurrent(p, epoch, player, playEpoch) || selectionBusy()) return;
+            const token = {};
+            pendingVideoSelection = token;
+            refreshTrackSelector();
+            void p.selectVideoTrack(reference).then(() => {
+                if (playbackOwnerIsCurrent(p, epoch, player, playEpoch)) log(`Switched to ${reference.name}`);
+            }).catch((error: Error) => {
+                if (playbackOwnerIsCurrent(p, epoch, player, playEpoch)) log(`Switch failed: ${error.message}`);
+            }).finally(() => {
+                if (!playbackOwnerIsCurrent(p, epoch, player, playEpoch) || pendingVideoSelection !== token) return;
+                pendingVideoSelection = null;
+                refreshTrackSelector();
             });
-
-            videoTrackMenu.appendChild(item);
-        }
-    } else {
-        videoTrackDropdown.classList.remove('visible');
-    }
-
-    // Audio dropdown — show codec/bitrate info (no switching yet)
-    // TODO: wire audio track switching when implemented
-    const catalog = (p as any)._catalogState;
-    if (catalog) {
-        const audioTracks = catalog.tracks.filter((t: any) => t.role === 'audio');
-        if (audioTracks.length > 0) {
-            audioTrackDropdown.classList.add('visible');
-            const current = audioTracks[0];
-            audioTrackLabel.textContent = current.codec ?? 'Audio';
-
-            const chevron = audioTrackBtn.querySelector('.chevron') as HTMLElement;
-            if (chevron) chevron.style.display = audioTracks.length > 1 ? '' : 'none';
-
-            audioTrackMenu.innerHTML = '';
-            for (const t of audioTracks) {
-                const item = document.createElement('div');
-                item.className = 'track-dropdown-item';
-                if (t === current) item.classList.add('active');
-
-                const nameSpan = document.createElement('span');
-                nameSpan.textContent = t.codec ?? t.name;
-
-                const detailSpan = document.createElement('span');
-                detailSpan.className = 'item-detail';
-                const parts: string[] = [];
-                if (t.bitrate) parts.push(`${(t.bitrate / 1000).toFixed(0)}k`);
-                if (t.samplerate) parts.push(`${t.samplerate / 1000}kHz`);
-                detailSpan.textContent = parts.join(' ');
-
-                item.appendChild(nameSpan);
-                item.appendChild(detailSpan);
-                audioTrackMenu.appendChild(item);
-            }
-        }
-    }
+        },
+    }, !p || selectionBusy() || p.state === 'error' || p.state === 'ended');
 }

@@ -1,6 +1,6 @@
 {
-  "name": "@moqt/playback",
-  "version": "0.5.7",
+  "name": "@openmoq/playback",
+  "version": "0.7.0",
   "description": "Sans-I/O media playback core for Media over QUIC (MoQ): jitter buffer, A/V sync, gap detection, decoder state machine, and pipeline orchestration.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
@@ -49,8 +49,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@moqt/transport": "file:../transport",
-    "@moqt/loc": "file:../loc"
+    "@openmoq/transport": "file:../transport",
+    "@openmoq/loc": "file:../loc"
   },
   "scripts": {
     "build": "tsc && tsup",

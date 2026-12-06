@@ -8,14 +8,15 @@
  * @see draft-ietf-moq-transport-16 §10.2.1.1 (Object Status)
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { PlaybackPipeline } from './pipeline.js';
 import { SyncController } from './sync.js';
+import { AdaptiveToleranceController } from './adaptive-tolerance.js';
 import { DefaultRecoveryController } from './recovery.js';
-import type { ClockSource, DecoderCommand, PlaybackEvent, PlaybackConfig, DecoderFeedback } from './types.js';
-import type { MoqtObjectData, MoqtObjectGap } from '@moqt/transport';
-import { varint, ObjectStatus } from '@moqt/transport';
-import type { LocHeaders } from '@moqt/loc';
+import type { ClockSource, DecoderCommand, PlaybackEvent, PlaybackConfig } from './types.js';
+import type { MoqtObjectData, MoqtObjectGap } from '@openmoq/transport';
+import { varint, ObjectStatus } from '@openmoq/transport';
+import type { LocHeaders } from '@openmoq/loc';
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 
@@ -114,7 +115,7 @@ function createPipeline(opts: {
         sync,
         onCommand: (cmd) => commands.push(cmd),
         onEvent: (evt) => events.push(evt),
-        recovery: opts.recovery,
+        ...(opts.recovery !== undefined ? { recovery: opts.recovery } : {}),
     });
 
     return { pipeline, commands, events, sync };
@@ -123,6 +124,49 @@ function createPipeline(opts: {
 // ─── Tests ────────────────────────────────────────────────────────────
 
 describe('PlaybackPipeline', () => {
+    it('counts only submitted video keyframes across reset', () => {
+        const { pipeline, commands } = createPipeline({ mediaType: 'video', clock: new MockClock() });
+        pipeline.pushObject(makeData(0, 0), videoHeaders(0n, true));
+        pipeline.tick(); // The unconfigured decoder skips this keyframe.
+        expect(commands.filter(c => c.type === 'decode_video')).toHaveLength(0);
+        expect(pipeline.keyframesSubmitted).toBe(0);
+        pipeline.configure(new Uint8Array([1, 100]));
+        pipeline.pushObject(makeData(0, 1), videoHeaders(33_333n, true));
+        pipeline.pushObject(makeData(0, 2), videoHeaders(66_666n, false));
+        pipeline.tick();
+        expect(commands.filter(c => c.type === 'decode_video').map(c => c.chunk.type)).toEqual(['key', 'delta']);
+        expect(pipeline.keyframesSubmitted).toBe(1);
+        pipeline.reset();
+        expect(pipeline.keyframesSubmitted).toBe(1);
+        pipeline.pushObject(makeData(1, 0), videoHeaders(100_000n, true));
+        pipeline.tick();
+        expect(commands.filter(c => c.type === 'decode_video')).toHaveLength(3);
+        expect(pipeline.keyframesSubmitted).toBe(2);
+        const audio = createPipeline({ mediaType: 'audio', clock: new MockClock() });
+        audio.pipeline.configure(new Uint8Array([1]));
+        audio.pipeline.pushObject(makeData(0, 0), audioHeaders(0n)); audio.pipeline.tick();
+        expect(audio.commands.filter(c => c.type === 'decode_audio')).toHaveLength(1);
+        expect(audio.pipeline.keyframesSubmitted).toBeUndefined();
+    });
+
+    it.each(['video', 'audio'] as const)('preserves exact %s source time on the emitted decode command', (mediaType) => {
+        const clock = new MockClock();
+        const { pipeline, commands } = createPipeline({ mediaType, clock });
+        if (mediaType === 'audio') pipeline.configure(new Uint8Array([1]));
+        pipeline.pushObject(makeData(0, 0), {
+            ...videoHeaders(1_000_011n, true, new Uint8Array([1, 100])),
+            timestamp: 90_001n,
+            timescale: 90_000n,
+            timestampIsWallClock: false,
+        });
+        pipeline.tick();
+        const decode = commands.find(c => c.type === 'decode_video' || c.type === 'decode_audio');
+        expect(decode).toBeDefined();
+        if (decode?.type !== 'decode_video' && decode?.type !== 'decode_audio') throw new Error('decode missing');
+        expect(decode.chunk.sourceTimestamp).toEqual({ ticks: 90_001n, ticksPerSecond: 90_000n, domain: 'media' });
+        expect(decode.chunk.timestamp).toBe(1_000_011);
+    });
+
     it('sequential group, 3 video objects → configure + 3 decode commands (§4.2)', () => {
         const clock = new MockClock();
         clock.set(5_000_000);
@@ -269,10 +313,122 @@ describe('PlaybackPipeline', () => {
         expect(resets.length).toBeGreaterThanOrEqual(1);
     });
 
-    it('keyframe recovery after gap → decode resumes (§2.3.2.2)', () => {
+    it.each([['video', 2], ['audio', 2], ['video', 4], ['audio', 4]] as const)('counts %s gap decisions to group %s once and preserves the count on reset', (mediaType, target) => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType, clock });
+        sync.setAudioReference(1_000_000_000n);
+        if (mediaType === 'audio') pipeline.configure(new Uint8Array([1]));
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.tick();
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(target, 0), videoHeaders(1_000_000_000n + BigInt(target) * 100_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        // Multiple missing groups still make one decision, without a new notification.
+        expect(events.map(event => event.type)).toEqual(mediaType === 'video'
+            ? ['partial_group_abandoned', 'skip_forward'] : ['skip_forward']);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(pipeline.gapCount).toBe(1);
+        pipeline.reset();
+        expect(pipeline.gapCount).toBe(1);
+    });
+
+    it.each(['video', 'audio'] as const)('bounds counting end markers during contiguous %s playback without changing a later gap', mediaType => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType, clock });
+        sync.setAudioReference(1_000_000_000n);
+        if (mediaType === 'audio') pipeline.configure(new Uint8Array([1]));
+        // Inspect retained marker storage without adding a public diagnostic API.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        for (let group = 0; group < 1000; group++) {
+            pipeline.pushObject(makeData(group, 0), videoHeaders(1_000_000_000n + BigInt(group) * 100_000n, true, new Uint8Array([1])));
+            pipeline.pushObject(makeGap(group, 1, ObjectStatus.END_OF_GROUP));
+            pipeline.tick(); clock.advance(100_000);
+        }
+        expect(commands.filter(command => command.type === (mediaType === 'video' ? 'decode_video' : 'decode_audio'))).toHaveLength(1000);
+        expect(pipeline.gapCount).toBe(0);
+        expect(events.some(event => event.type === 'skip_forward')).toBe(false);
+        const retained = markers.size;
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(1001, 0), videoHeaders(1_100_100_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(1);
+        expect(events).toEqual([{ type: 'skip_forward', fromGroupId: 999n, toGroupId: 1001n }]);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(retained).toBeLessThanOrEqual(1);
+    });
+
+    it('clears counting end markers on reset', () => {
+        const { pipeline } = createPipeline({ mediaType: 'video', clock: new MockClock() });
+        // Inspect only the count's storage; playback end markers have independent semantics.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        pipeline.endGroup(1n); pipeline.endGroup(2n);
+        expect(markers.size).toBe(2);
+        pipeline.reset();
+        expect(markers.size).toBe(0);
+    });
+
+    it('prunes counting end markers after a skip', () => {
         const clock = new MockClock();
         clock.set(5_000_000);
         const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        // Group 1 ended; group 2 is missing. Normal progress cannot prune both old markers.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP)); pipeline.tick();
+        pipeline.pushObject(makeGap(1, 0, ObjectStatus.END_OF_GROUP));
+        expect(markers.size).toBe(2);
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(3, 0), videoHeaders(1_000_300_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(1);
+        expect(events).toEqual([{ type: 'skip_forward', fromGroupId: 0n, toGroupId: 3n }]);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(markers.size).toBe(0);
+    });
+
+    it('counts a missing group after switching away from a track that ended that group', () => {
+        const run = (oldEnd: boolean) => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+            sync.setAudioReference(1_000_000_000n);
+            if (oldEnd) pipeline.endGroup(1n);
+            pipeline.resetForTrackSwitch(0n);
+            pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+            pipeline.tick(); commands.length = 0; events.length = 0;
+            pipeline.pushObject(makeData(2, 0), videoHeaders(1_000_200_000n, true, new Uint8Array([1])));
+            pipeline.tick();
+            expect(pipeline.gapCount).toBe(0);
+            clock.advance(250_000); pipeline.tick();
+            return { count: pipeline.gapCount, commands, events };
+        };
+        const control = run(false), switched = run(true);
+        expect(control.count).toBe(1);
+        expect(switched.commands).toEqual(control.commands);
+        expect(switched.events).toEqual(control.events);
+        expect(switched.count).toBe(control.count);
+    });
+
+    it('does not count explicitly ended groups as gap decisions', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP)); pipeline.tick();
+        pipeline.pushObject(makeGap(1, 0, ObjectStatus.END_OF_GROUP));
+        pipeline.pushObject(makeData(2, 0), videoHeaders(1_000_200_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(0);
+    });
+
+    it('keyframe recovery after gap → decode resumes (§2.3.2.2)', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, sync } = createPipeline({ mediaType: 'video', clock });
         sync.setAudioReference(1_000_000_000n);
 
         // Consume group 0
@@ -329,10 +485,52 @@ describe('PlaybackPipeline', () => {
         expect(flushCmd).toBeDefined();
     });
 
+    it('consumes buffered video before the EOT flush', () => {
+        const clock = new MockClock(); clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_TRACK));
+        commands.length = 0;
+        pipeline.tick();
+        expect(commands.some(command => command.type === 'decode_video')).toBe(true);
+        pipeline.tick();
+        expect(events.filter(event => event.type === 'track_ended')).toHaveLength(1);
+        expect(commands.findIndex(command => command.type === 'flush')).toBeGreaterThan(
+            commands.findIndex(command => command.type === 'decode_video'));
+    });
+
+    it('resolves a missing group while draining buffered video toward EOT', () => {
+        const clock = new MockClock(); clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.tick();
+        pipeline.pushObject(makeData(2, 0), videoHeaders(1_000_100_000n, true));
+        pipeline.pushObject(makeGap(3, 0, ObjectStatus.END_OF_TRACK));
+        for (let i = 0; i < 10; i++) { clock.advance(1_000_000); pipeline.tick(); }
+        expect(commands.filter(command => command.type === 'decode_video')).toHaveLength(2);
+        expect(events.filter(event => event.type === 'track_ended')).toHaveLength(1);
+    });
+
+    it.each(['reset', 'switch'] as const)('a retired terminal hold cannot release the successor hold after %s', reset => {
+        const clock = new MockClock(); clock.set(5_000_000);
+        const { pipeline, events, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        const old = pipeline.holdTrackEnd();
+        if (reset === 'reset') pipeline.reset(); else pipeline.resetForTrackSwitch(0n);
+        const current = pipeline.holdTrackEnd(); old(); old();
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(1, 0, ObjectStatus.END_OF_TRACK));
+        pipeline.tick(); pipeline.tick(); expect(events.filter(event => event.type === 'track_ended')).toEqual([]);
+        current(); current(); pipeline.tick();
+        expect(events.filter(event => event.type === 'track_ended')).toHaveLength(1);
+    });
+
     it('track_ended emits only once across multiple ticks', () => {
         const clock = new MockClock();
         clock.set(5_000_000);
-        const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+        const { pipeline, events, sync } = createPipeline({ mediaType: 'video', clock });
         sync.setAudioReference(1_000_000_000n);
 
         // Consume group 0
@@ -1204,105 +1402,17 @@ describe('PlaybackPipeline', () => {
         });
     });
 
-    // ─── Live Catch-Up (§5.1.16) ──────────────────────────────────
-
-    describe('catch-up', () => {
-        // Mock wall clock for latency measurement
-        class MockWallClock {
-            private _now = 0;
-            now(): number { return this._now; }
-            set(us: number): void { this._now = us; }
-        }
-
-        function createCatchUpPipeline(wallClock: MockWallClock) {
-            const clock = new MockClock();
-            clock.set(5_000_000);
-            const sync = new SyncController({
-                driftThresholdUs: 500_000,
-                clock,
-                targetLatencyMs: 1000,
-                maxCatchUpRate: 1.1,
-                catchUpThresholdMs: 500,
-                catchUpRecoveryMs: 50,
-                wallClock,
-            });
-            const commands: DecoderCommand[] = [];
-            const events: PlaybackEvent[] = [];
-            const pipeline = new PlaybackPipeline({
-                mediaType: 'audio',
-                config: DEFAULT_CONFIG,
-                clock,
-                sync,
-                onCommand: (cmd) => commands.push(cmd),
-                onEvent: (evt) => events.push(evt),
-            });
-            return { pipeline, commands, events, sync, clock };
-        }
-
-        it('emits set_playback_rate command during catch-up (§5.1.16)', () => {
-            const wallClock = new MockWallClock();
-            const { pipeline, commands, sync } = createCatchUpPipeline(wallClock);
-
-            // Set up audio reference
-            sync.setAudioReference(1_000_000_000n);
-
-            // Configure audio decoder first
-            pipeline.configure(new Uint8Array([0x00]));
-
-            // Push audio object with high latency (1600ms > target 1000 + threshold 500)
-            wallClock.set(1_001_600_000);
-            pipeline.pushObject(
-                makeData(0, 0),
-                audioHeaders(1_000_000_000n),
-            );
-            pipeline.tick();
-
-            // Should have: configure + catch_up rate command + decode_audio
-            const rateCmd = commands.find(c => c.type === 'set_playback_rate');
-            expect(rateCmd).toBeDefined();
-            expect((rateCmd as any).rate).toBeGreaterThan(1.0);
-        });
-
-        it('emits catch_up_changed event on activation (§5.1.16)', () => {
-            const wallClock = new MockWallClock();
-            const { pipeline, events, sync } = createCatchUpPipeline(wallClock);
-
-            sync.setAudioReference(1_000_000_000n);
-            pipeline.configure(new Uint8Array([0x00]));
-
-            // Push with high latency
-            wallClock.set(1_001_600_000);
-            pipeline.pushObject(makeData(0, 0), audioHeaders(1_000_000_000n));
-            pipeline.tick();
-
-            const catchUpEvt = events.find(e => e.type === 'catch_up_changed');
-            expect(catchUpEvt).toBeDefined();
-            expect((catchUpEvt as any).state.active).toBe(true);
-            expect((catchUpEvt as any).state.latencyMs).toBe(1600);
-        });
-
-        it('does not spam commands when rate unchanged', () => {
-            const wallClock = new MockWallClock();
-            const { pipeline, commands, sync } = createCatchUpPipeline(wallClock);
-
-            sync.setAudioReference(1_000_000_000n);
-            pipeline.configure(new Uint8Array([0x00]));
-
-            // Push two objects at the same latency — rate should be emitted once
-            wallClock.set(1_001_600_000);
-            pipeline.pushObject(makeData(0, 0), audioHeaders(1_000_000_000n));
-            pipeline.tick();
-
-            const firstRateCount = commands.filter(c => c.type === 'set_playback_rate').length;
-            expect(firstRateCount).toBe(1);
-
-            // Push another object at same latency — rate unchanged, no new command
-            pipeline.pushObject(makeData(0, 1), audioHeaders(1_000_000_001n));
-            pipeline.tick();
-
-            const secondRateCount = commands.filter(c => c.type === 'set_playback_rate').length;
-            expect(secondRateCount).toBe(1); // Still 1 — not spammed
-        });
+    it('records capture age independently of rendering', () => {
+        const clock = new MockClock(); clock.set(5_000_000);
+        const sync = new SyncController({ clock, driftThresholdUs: 500_000,
+            wallClock: { now: () => 1_001_600_000 } });
+        const { pipeline } = createPipeline({ mediaType: 'audio', clock, sync });
+        sync.setAudioReference(1_000_000_000n);
+        pipeline.configure(new Uint8Array([0x00]));
+        pipeline.pushObject(makeData(0, 0), audioHeaders(1_000_000_000n));
+        pipeline.tick();
+        expect(sync.latencyUs).toBe(1_600_000);
+        expect(sync.captureTimestampAgeUs).toBe(1_600_000);
     });
 
     // ── Automatic sync re-anchor on drift ────────────────────────────
@@ -1341,6 +1451,7 @@ describe('PlaybackPipeline', () => {
             pipeline.handleFeedback({
                 type: 'frame_rendered',
                 captureTimestampUs: 1_000_400_000n,
+                mediaType: 'video',
                 scheduledRenderUs: 5_400_000,
                 actualRenderUs: 5_700_000,
             });
@@ -1386,6 +1497,7 @@ describe('PlaybackPipeline', () => {
             pipeline.handleFeedback({
                 type: 'frame_rendered',
                 captureTimestampUs: 1_000_400_000n,
+                mediaType: 'video',
                 scheduledRenderUs: 5_400_000,
                 actualRenderUs: 5_700_000,
             });
@@ -1744,31 +1856,25 @@ describe('PlaybackPipeline', () => {
             expect([...ts].sort((a, b) => Number(a - b))).toEqual(ts);
         });
 
-        it('DOCUMENTED LIMITATION: a tick between live tail and fetched head discards one tail object per tick', () => {
-            // The reset-sync path (initial join / pause-resume) extracts and
-            // drops the buffer top when it is not a keyframe, one object per
-            // tick, until a keyframe-starting group appears. Under warm start
-            // this means live-tail objects racing ahead of the FETCH head can
-            // be discarded, leaving a gap the existing gap-timeout recovery
-            // must skip. This test pins that exact behavior so any future
-            // keyframe-wait relaxation shows up as a deliberate change.
-            const clock = new MockClock();
-            clock.set(5_000_000);
+        it('retains live tail across ticks until the fetched head establishes decode order', () => {
+            const clock = new MockClock(); clock.set(5_000_000);
             const { pipeline, commands, sync } = createPipeline({ mediaType: 'video', clock });
             sync.setAudioReference(1_000_000_000n);
-
-            pipeline.pushObject(makeData(0, 2), videoHeaders(1_000_066_000n, false));
-            pipeline.pushObject(makeData(0, 3), videoHeaders(1_000_100_000n, false));
-            pipeline.tick(); // discards object 2 (top, not a keyframe)
-
+            const tail2 = {}, tail3 = {}, discarded = vi.fn(); pipeline.inputObserver = discarded;
+            pipeline.pushObject(makeData(0, 2), videoHeaders(1_000_066_000n, false), tail2);
+            pipeline.pushObject(makeData(0, 3), videoHeaders(1_000_100_000n, false), tail3);
+            pipeline.tick();
+            expect(pipeline.bufferedGroupCount).toBe(1);
+            expect(commands).toEqual([]); expect(discarded).not.toHaveBeenCalled();
             pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([0x01, 0x64])));
             pipeline.pushObject(makeData(0, 1), videoHeaders(1_000_033_000n, false));
             pipeline.tick();
-
-            // Head decodes; object 3 is stranded behind the discarded 2 (gap
-            // recovery, not this test's scope, would eventually skip forward).
-            const decoded = commands.filter((c) => c.type === 'decode_video');
-            expect(decoded.length).toBe(2);
+            const decoded = commands.filter(c => c.type === 'decode_video');
+            expect(decoded).toHaveLength(4);
+            expect(decoded.map(c => c.chunk.timestamp)).toEqual([1_000_000_000, 1_000_033_000, 1_000_066_000, 1_000_100_000]);
+            expect(decoded[2]?.inputToken).toBe(tail2); expect(decoded[3]?.inputToken).toBe(tail3);
+            expect(commands.filter(c => c.type === 'reset')).toEqual([]);
+            expect(discarded).not.toHaveBeenCalled(); expect(pipeline.bufferedGroupCount).toBe(0);
         });
     });
 
@@ -1981,10 +2087,32 @@ describe('PlaybackPipeline', () => {
             expect(decodes.length).toBe(0);
         });
 
+        it('a late audio frame is dropped, unless the late-audio handler moves the clock', () => {
+            const run = (handler?: (offsetUs: number) => boolean) => {
+                const clock = new MockClock();
+                clock.set(5_000_000);
+                const { pipeline, commands, sync } = createPipeline({ mediaType: 'audio', clock });
+                pipeline.configure(new Uint8Array([0x01]));
+                sync.setAudioReference(1_000_000_000n);
+                if (handler) pipeline.lateAudioHandler = offsetUs => handler(offsetUs) && (sync.slipReference(-offsetUs + 500_000), true);
+                clock.advance(2_000_000); // delivery has fallen two seconds behind the clock
+                pipeline.pushObject(makeData(0, 0), audioHeaders(1_000_020_000n));
+                pipeline.tick();
+                return commands.filter(c => c.type === 'decode_audio').length;
+            };
+            expect(run()).toBe(0);
+            expect(run(() => false)).toBe(0);
+            expect(run(() => true)).toBe(1);
+            const validation = createPipeline({ mediaType: 'audio', clock: new MockClock() }).pipeline;
+            expect(() => Reflect.set(validation, 'lateAudioHandler', 42)).toThrow(TypeError);
+            validation.lateAudioHandler = undefined;
+
+        });
+
         it('audio is NOT affected by video group lifecycle (independently decodable)', () => {
             const clock = new MockClock();
             clock.set(5_000_000);
-            const { pipeline, commands, sync } = createPipeline({ mediaType: 'audio', clock });
+            const { pipeline, commands } = createPipeline({ mediaType: 'audio', clock });
 
             pipeline.configure(new Uint8Array([0x01]));
 
@@ -2002,4 +2130,257 @@ describe('PlaybackPipeline', () => {
             expect(decodes.length).toBe(1);
         });
     });
+
+    describe('PlaybackPipeline — media-time timestamps', () => {
+        it('adapts equally to arrival jitter for wall-clock and media-time timestamp epochs', () => {
+            const run = (isWallClock: boolean) => {
+                const clock = new MockClock();
+                const { pipeline } = createPipeline({
+                    mediaType: 'audio', clock,
+                    config: { ...DEFAULT_CONFIG, adaptiveTolerance: true },
+                });
+                const epoch = isWallClock ? 1_800_000_000_000_000n : 0n;
+                for (let i = 0; i < 30; i++) {
+                    clock.advance(i % 2 === 0 ? 20_000 : 270_000);
+                    pipeline.pushObject(makeData(i, 0), {
+                        captureTimestamp: epoch + BigInt(i) * 20_000n,
+                        timestampIsWallClock: isWallClock,
+                    });
+                }
+                return pipeline.effectiveGapTimeoutUs;
+            };
+            expect(run(false)).toBeCloseTo(run(true), 0);
+        });
+
+        it('keeps video capture age when shared-sync audio uses media timestamps', () => {
+            const clock = new MockClock();
+            const now = 1_800_000_000_000_000;
+            const sync = new SyncController({ driftThresholdUs: 500_000, clock, wallClock: { now: () => now } });
+            const video = createPipeline({ mediaType: 'video', clock, sync });
+            const audio = createPipeline({ mediaType: 'audio', clock, sync });
+            video.pipeline.configure(new Uint8Array([1]));
+            audio.pipeline.configure(new Uint8Array([1]));
+            video.pipeline.pushObject(makeData(1, 0), {
+                ...videoHeaders(BigInt(now - 250_000), true), timestampIsWallClock: true,
+            });
+            video.pipeline.tick();
+            expect(sync.captureTimestampAgeUs).toBe(250_000);
+            expect(video.commands.some(command => command.type === 'decode_video')).toBe(true);
+            audio.pipeline.pushObject(makeData(1, 0), {
+                captureTimestamp: 500_000n, timestampIsWallClock: false,
+            });
+            audio.pipeline.tick();
+            expect(sync.captureTimestampAgeUs).toBe(250_000);
+        });
+
+        it('does not measure wall-clock latency when timestampIsWallClock is false', () => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const config: PlaybackConfig = { ...DEFAULT_CONFIG, adaptiveTolerance: true };
+            const { pipeline, sync } = createPipeline({ mediaType: 'audio', clock, config });
+            const spy = vi.spyOn(sync, 'observeCaptureTimestamp');
+
+            pipeline.pushObject(makeData(1, 0), { captureTimestamp: 1_000_000n, timestampIsWallClock: false });
+            pipeline.tick();
+
+            expect(spy).toHaveBeenCalledWith(1_000_000n, false, 'audio');
+            expect(sync.latencyUs).toBe(0);
+        });
+
+        it('a timescale-bearing stream schedules like its microsecond equivalent', () => {
+            const clockA = new MockClock();
+            const clockB = new MockClock();
+            const a = createPipeline({ mediaType: 'audio', clock: clockA });
+            const b = createPipeline({ mediaType: 'audio', clock: clockB });
+
+            a.pipeline.configure(new Uint8Array([0x01]));
+            b.pipeline.configure(new Uint8Array([0x01]));
+
+            for (let i = 0; i < 3; i++) {
+                a.pipeline.pushObject(makeData(i, 0), { captureTimestamp: BigInt(i) * 20_000n, timestampIsWallClock: true });
+                b.pipeline.pushObject(makeData(i, 0), {
+                    timestamp: BigInt(i) * 960n,
+                    timescale: 48_000n,
+                    captureTimestamp: BigInt(i) * 20_000n,
+                    timestampIsWallClock: false,
+                });
+            }
+            a.pipeline.tick();
+            b.pipeline.tick();
+
+            const renderA = a.commands.filter(c => c.type === 'decode_audio').map(c => c.renderTimeUs);
+            const renderB = b.commands.filter(c => c.type === 'decode_audio').map(c => c.renderTimeUs);
+            expect(renderA.length).toBe(3);
+            expect(renderB).toEqual(renderA);
+        });
+    });
+});
+
+describe('PlaybackPipeline — LOC-04 Audio Config', () => {
+    it('emits configure once for repeated identical audioConfig', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands } = createPipeline({ mediaType: 'audio', clock });
+        const cfg = Uint8Array.from([0x12, 0x10]);
+        pipeline.pushObject(makeData(0, 0), { captureTimestamp: 0n, audioConfig: cfg });
+        pipeline.pushObject(makeData(1, 0), { captureTimestamp: 20_000n, audioConfig: Uint8Array.from(cfg) });
+        pipeline.tick();
+        const configures = commands.filter(c => c.type === 'configure');
+        expect(configures).toHaveLength(1);
+        expect(configures[0]).toEqual({ type: 'configure', mediaType: 'audio', config: cfg });
+    });
+
+    it('a video pipeline ignores audioConfig', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands } = createPipeline({ mediaType: 'video', clock });
+        pipeline.pushObject(makeData(0, 0), {
+            captureTimestamp: 0n,
+            audioConfig: Uint8Array.from([1]),
+            videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: true, discardable: false, baseLayerSync: false, temporalId: 0 },
+        });
+        pipeline.tick();
+        expect(commands.filter(c => c.type === 'configure')).toHaveLength(0);
+    });
+});
+
+
+it('excludes actual backfill arrivals from jitter without suppressing live arrivals', () => {
+    const arrived = vi.spyOn(AdaptiveToleranceController.prototype, 'onFrameArrived');
+    const clock = new MockClock();
+    const { pipeline } = createPipeline({ mediaType: 'video', clock,
+        config: { ...DEFAULT_CONFIG, adaptiveTolerance: true } });
+    try {
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000n, true), undefined, { backfill: true });
+        expect.soft(arrived).not.toHaveBeenCalled();
+        pipeline.pushObject(makeData(0, 1), videoHeaders(1_033_333n, false));
+        expect(arrived).toHaveBeenCalledTimes(1);
+    } finally { arrived.mockRestore(); }
+});
+
+function joinedBackfill(backfill: boolean, audioFirst = true) {
+    const clock = new MockClock(); clock.set(5_000_000);
+    const sync = new SyncController({ clock, wallClock: { now: () => 1_000_250_000 },
+        driftThresholdUs: 150_000 });
+    const audio = createPipeline({ mediaType: 'audio', clock, sync });
+    const video = createPipeline({ mediaType: 'video', clock, sync });
+    audio.pipeline.configure(new Uint8Array([1]));
+    const anchorAudio = () => { audio.pipeline.pushObject(makeData(0, 0), audioHeaders(1_000_000_000n)); audio.pipeline.tick(); };
+    if (audioFirst) anchorAudio();
+    video.pipeline.pushObject(makeData(0, 0), videoHeaders(999_500_000n, true, new Uint8Array([1])), undefined, { backfill });
+    video.pipeline.tick();
+    const ageAfterHead = sync.latencyUs;
+    if (!audioFirst) anchorAudio();
+    clock.advance(50_000);
+    audio.pipeline.pushObject(makeData(0, 1), audioHeaders(1_000_033_333n)); audio.pipeline.tick();
+    video.pipeline.pushObject(makeData(0, 1), videoHeaders(1_000_033_333n, false)); video.pipeline.tick();
+    const a = audio.commands.filter(command => command.type === 'decode_audio').at(-1);
+    const v = video.commands.filter(command => command.type === 'decode_video').at(-1);
+    if (!a || !v) throw new Error('fixture did not emit both decode commands');
+    return { difference: v.renderTimeUs - a.renderTimeUs, ageAfterHead };
+}
+
+describe('backfill timing on the shared playback clock', () => {
+    it('keeps later live video aligned with same-PTS audio after audio-first backfill', () => {
+        expect(joinedBackfill(true).difference).toBe(0);
+    });
+    it('keeps video-first backfill aligned when audio establishes the reference later', () => {
+        expect(joinedBackfill(true, false).difference).toBe(0);
+    });
+    it('preserves the ordinary live-join re-anchor', () => {
+        expect(joinedBackfill(false).difference).toBe(516_000);
+    });
+    it('does not change live capture age in response to older backfill', () => {
+        const head = joinedBackfill(true);
+        expect.soft(head.ageAfterHead).toBe(250_000);
+        const ordinary = joinedBackfill(false);
+        expect(ordinary.ageAfterHead).toBe(750_000);
+    });
+    it.each(['reset', 'eviction'] as const)('forgets the backfill bit with buffered ownership on %s', action => {
+        const clock = new MockClock(); clock.set(5_000_000);
+        const sync = new SyncController({ clock, driftThresholdUs: 150_000 });
+        sync.setAudioReference(1_000_000_000n);
+        const { pipeline, commands } = createPipeline({ mediaType: 'video', clock, sync,
+            config: { ...DEFAULT_CONFIG, maxBufferDepth: 1 } });
+        pipeline.pushObject(makeData(0, 0, undefined, 0, 200), videoHeaders(999_500_000n, true), undefined, { backfill: true });
+        if (action === 'reset') pipeline.reset();
+        else {
+            pipeline.pushObject(makeData(0, 1, undefined, 0, 1), videoHeaders(999_533_333n, false));
+            // Keep the replacement queued until a higher-priority ordinary
+            // Object0 can re-admit before abandonment seals this Group.
+        }
+        pipeline.pushObject(makeData(0, 0, undefined, 0, 0), videoHeaders(999_500_000n, true, new Uint8Array([1])));
+        pipeline.tick();
+        expect(commands.filter(command => command.type === 'decode_video')).toHaveLength(1);
+        expect(sync.videoJoinOffsetUs).toBe(516_000);
+    });
+});
+
+it.each([false, true])('a refused input cannot mark its reentrant replacement as backfill: %s', backfill => {
+    const clock = new MockClock(); clock.set(5_000_000);
+    const sync = new SyncController({ clock, driftThresholdUs: 150_000 });
+    sync.setAudioReference(1_000_000_000n);
+    const commands: DecoderCommand[] = [];
+    let recoveries = 0;
+    const pipeline = new PlaybackPipeline({
+        mediaType: 'video', clock, sync, config: { ...DEFAULT_CONFIG, maxBufferDepth: 1 },
+        recovery: new DefaultRecoveryController(), onCommand: command => commands.push(command),
+        onEvent: event => {
+            if (event.type !== 'recovery') return;
+            recoveries++;
+            pipeline.reset();
+            pipeline.pushObject(makeData(0, 0), videoHeaders(999_500_000n, true, new Uint8Array([1])));
+        },
+    });
+    pipeline.pushObject(makeData(1, 0), videoHeaders(1_000_000_000n, true));
+    pipeline.pushObject(makeData(0, 0), videoHeaders(999_500_000n, true), undefined, { backfill });
+    pipeline.tick();
+    expect(recoveries).toBe(1);
+    expect(commands.filter(command => command.type === 'decode_video')).toHaveLength(1);
+    expect(sync.videoJoinOffsetUs).toBe(516_000);
+});
+
+it('contains a late-audio handler exception as a dropped frame', () => {
+    const clock = new MockClock(); clock.set(100_000);
+    const sync = new SyncController({ clock, driftThresholdUs: 500_000 }); sync.setAudioReference(0n);
+    const { pipeline, commands } = createPipeline({ mediaType: 'audio', clock, sync });
+    pipeline.configure(new Uint8Array([1]));
+    pipeline.lateAudioHandler = () => { throw new Error('application handler'); };
+    clock.advance(1_000_000);
+    pipeline.pushObject(makeData(0, 0), audioHeaders(0n));
+    expect(() => pipeline.tick()).not.toThrow();
+    expect(commands.filter(command => command.type === 'decode_audio')).toEqual([]);
+});
+
+
+it.each(['video', 'audio'] as const)('offers measured %s jitter and restarts it on reset', mediaType => {
+    const clock = new MockClock();
+    const { pipeline } = createPipeline({ mediaType, clock,
+        config: { ...DEFAULT_CONFIG, adaptiveTolerance: true } });
+    const disabled = createPipeline({ mediaType, clock }).pipeline;
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    pipeline.pushObject(makeData(0, 0));
+    pipeline.pushObject(makeData(0, 1), audioHeaders(0n), undefined, { backfill: true });
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    for (const target of [pipeline, disabled]) target.pushObject(makeData(1, 0), audioHeaders(0n));
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    clock.advance(60_000);
+    for (const target of [pipeline, disabled]) target.pushObject(makeData(1, 1), audioHeaders(20_000n));
+    expect(pipeline.jitterEmaMs).toBe(5);
+    expect(pipeline.jitterVarMs).toBe(10);
+    expect(disabled.jitterEmaMs).toBeUndefined();
+    expect(disabled.jitterVarMs).toBeUndefined();
+    pipeline.reset();
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    pipeline.pushObject(makeData(2, 0), audioHeaders(1_000_000n));
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    clock.advance(28_000);
+    pipeline.pushObject(makeData(2, 1), audioHeaders(1_020_000n));
+    expect(pipeline.jitterEmaMs).toBe(1);
+    expect(pipeline.jitterVarMs).toBe(2);
 });

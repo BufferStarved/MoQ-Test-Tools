@@ -8,12 +8,15 @@
  * @module
  */
 
+import type { ResolvedTrackNamespace } from './track-identity.js';
+
 /**
  * Allowed packaging values.
  * @see draft-ietf-moq-msf-00 §5.1.12 Table 3
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (adds 'cmaf')
+ * @see draft-einarsson-moq-locmaf-01 §5 (adds 'locmaf'; CMSF catalogs only)
  */
-export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf';
+export type Packaging = 'loc' | 'mediatimeline' | 'eventtimeline' | 'cmaf' | 'locmaf' | 'moqlog' | 'moqmetrics' | 'catalog';
 
 /**
  * MSF-01 media-timeline template (§5.2.15 / §7.4): the inline fixed-duration
@@ -94,6 +97,9 @@ export type TrackRole =
     | 'eventtimeline'
     | 'caption'
     | 'subtitle'
+    | 'data'
+    | 'log'
+    | 'metrics'
     | 'signlanguage'
     | (string & {});
 
@@ -110,6 +116,35 @@ export interface CatalogTrack {
     readonly isLive: boolean;
     /** @see draft-ietf-moq-msf-00 §5.1.10 — Optional; inherits catalog namespace if absent */
     readonly namespace?: string;
+    /**
+     * Resolved wire namespace — ordered fields plus how they were determined.
+     *
+     * LIBRARY-PRODUCED and never read from catalog JSON: the formats declare
+     * only the `namespace` string, so accepting this from the wire would let a
+     * publisher assert a resolution the syntax cannot express. Parsers set it
+     * from the catalog context; an application supplying normalized tracks may
+     * set it on that explicit entry path.
+     *
+     * Absent means UNRESOLVED — parsed without catalog context — not "no
+     * namespace". `namespace` keeps its declared/inherited text unchanged.
+     *
+     * ENUMERABLE ON PURPOSE. It is normalized application state, so it must
+     * survive the spread-based clone and state operations this library and its
+     * callers use; hiding it would silently drop identity at the first `{...t}`.
+     * The consequence is that it is visible to `JSON.stringify` and to deep
+     * equality, which makes the serialization boundary explicit rather than
+     * incidental:
+     *
+     * - PROTOCOL serialization must project only the format's own fields.
+     *   The catalog builders emit a fixed field set and never this annotation.
+     * - APPLICATION serialization and cloning may keep it, and that is the
+     *   supported way to hand an already-normalized track to this library.
+     * - `JSON.stringify` of normalized state is NOT a catalog-wire serializer.
+     *   Re-parsing that output as raw protocol JSON deliberately ignores the
+     *   annotation, and text that was inherited would be re-read as declared,
+     *   so that round trip is not supported.
+     */
+    readonly resolvedNamespace?: ResolvedTrackNamespace;
     /** @see draft-ietf-moq-msf-00 §5.1.14 */
     readonly role?: TrackRole;
     /** @see draft-ietf-moq-msf-00 §5.1.18 */
@@ -147,13 +182,19 @@ export interface CatalogTrack {
     /** @see draft-ietf-moq-catalogformat-01 §3.2.16 — name of separate initialization track */
     readonly initTrack?: string;
     /** @see draft-ietf-moq-msf-00 §5.1.21 — array of track names this track depends on */
-    readonly depends?: string[];
+    readonly depends?: readonly (string | number)[];
     /** @see draft-ietf-moq-msf-00 §5.1.22 — temporal layer (0 = base) */
     readonly temporalId?: number;
     /** @see draft-ietf-moq-msf-00 §5.1.23 — spatial layer (0 = base) */
     readonly spatialId?: number;
     /** @see draft-ietf-moq-msf-00 §5.1.16 — target latency in ms; MUST NOT be present if isLive=false */
     readonly targetLatency?: number;
+    /**
+     * Live playback buffer limits in ms (msf-01 §5.2.9). Players SHOULD stabilize
+     * at `target` and SHOULD NOT operate below `min` or above `max`. Ignored when
+     * the track is not live.
+     */
+    readonly buffers?: { readonly min?: number; readonly target?: number; readonly max?: number };
     /** @see draft-ietf-moq-msf-00 §5.1.37 — track duration in ms; MUST NOT be present if isLive=true */
     readonly trackDuration?: number;
     /** @see draft-ietf-moq-msf-00 §5.1.13 — required if packaging="eventtimeline", MUST NOT appear otherwise */
@@ -170,10 +211,30 @@ export interface CatalogTrack {
     /** @see draft-ietf-moq-cmsf-00 §3.5.2.2 — max SAP type at object start */
     readonly maxObjSapStartingType?: number;
 
+    // ─── LOCMAF extension (draft-einarsson-moq-locmaf-01 §5) ─────
+
+    /**
+     * LOCMAF packaging version of the track. MUST be present iff
+     * packaging="locmaf". A receiver MUST NOT subscribe to a version it does
+     * not support — see {@link SUPPORTED_LOCMAF_VERSIONS}.
+     * @see draft-einarsson-moq-locmaf-01 §5
+     */
+    readonly locmafVersion?: string;
+
     // ─── MSF-01 / CMSF-01 catalog fields ─────────────────────────
 
     /** @see draft-ietf-moq-msf-01 §5.2.13 — reference to an initDataList id */
     readonly initRef?: string;
+    /** MSF-02 §5.2.45: trailing accessible window in milliseconds; absent is unspecified. */
+    readonly accessibleWindowTime?: number;
+    /** MSF-02 §5.2.46: positive integral objects per keyframe interval. */
+    readonly keyframeSpacing?: number;
+    /** MSF-02 §5.2.5: recognized packaging parameters; LOC defaults streamMapping to group. */
+    readonly packagingMetadata?: Readonly<Record<string, string>>;
+    /** MSF-02 §5.2.38: signaling only; encrypted playback is unsupported. */
+    readonly encryptionScheme?: string;
+    /** MSF-02 §5.2.42: opaque authorization metadata for the application's provider. */
+    readonly authInfo?: unknown;
     /** @see draft-ietf-moq-msf-01 §5.2.15 — inline media-timeline template */
     readonly template?: MsfMediaTemplate;
     /** @see draft-ietf-moq-cmsf-01 §4.1.2 — content-protection refIDs applying to this track */
@@ -187,6 +248,8 @@ export interface CatalogTrack {
 export interface Catalog {
     /** @see draft-ietf-moq-msf-00 §5.1.1 — Required; normalized to 1 (accepts "1"/"draft-01") */
     readonly version: number;
+    /** MSF-02 rules apply only when declared; absent preserves earlier profiles. */
+    readonly msfDraft?: 'draft-02';
     /** @see draft-ietf-moq-msf-00 §5.1.8 — Required */
     readonly tracks: readonly CatalogTrack[];
     /** @see draft-ietf-moq-msf-00 §5.1.6 — wallclock time in ms since epoch */
@@ -275,6 +338,8 @@ export type CatalogObject = Catalog | CatalogDelta;
  */
 export interface CatalogState {
     readonly version: number;
+    /** MSF-02 rules apply only when declared; absent preserves earlier profiles. */
+    readonly msfDraft?: 'draft-02';
     readonly tracks: CatalogTrack[];
     readonly generatedAt?: number;
     readonly isComplete?: boolean;
@@ -288,6 +353,8 @@ export interface CatalogState {
     /** @see draft-ietf-moq-msf-01 §5.1.5 — publish (reverse-direction) track objects */
     readonly publishTracks?: readonly CatalogTrack[];
 }
+
+export type { ResolvedTrackNamespace } from './track-identity.js';
 
 // ─── Selection types ──────────────────────────────────────────────────
 
@@ -393,7 +460,40 @@ export interface SapTimelineEntry {
 export const MSF_VERSION = 1;
 
 /**
+ * LOCMAF packaging version specified by draft-einarsson-moq-locmaf-01.
+ * @see draft-einarsson-moq-locmaf-01 §5
+ */
+export const LOCMAF_VERSION = '0.3';
+
+/**
+ * locmafVersion values this implementation can consume. A locmaf track whose
+ * locmafVersion is not listed MUST NOT be subscribed (the catalog still parses).
+ * @see draft-einarsson-moq-locmaf-01 §5
+ */
+export const SUPPORTED_LOCMAF_VERSIONS: readonly string[] = [LOCMAF_VERSION];
+
+/**
+ * Packaging values this implementation consumes. A track declaring any other
+ * packaging still parses, subject to the common track rules and the eventType
+ * and locmafVersion prohibitions, and MUST NOT be subscribed.
+ * @see draft-ietf-moq-msf-02 §5.2.4
+ */
+export const SUPPORTED_PACKAGINGS: readonly string[] = ['loc', 'mediatimeline', 'eventtimeline', 'cmaf', 'locmaf'];
+
+/**
  * The fixed catalog track name.
  * @see draft-ietf-moq-msf-00 §5
  */
 export const CATALOG_TRACK_NAME = 'catalog';
+
+/** MSF-02 §5.1.6: ordered operations, including partial updates. */
+export type Msf02DeltaOpKind = Msf01DeltaOpKind | 'update';
+export interface Msf02DeltaOp {
+    readonly op: Msf02DeltaOpKind;
+    readonly tracks: readonly Partial<CatalogTrack>[];
+}
+/** MSF-02 §5.3: generatedAt is required; no independent root fields. */
+export interface Msf02Delta {
+    readonly generatedAt: number;
+    readonly deltaUpdate: readonly Msf02DeltaOp[];
+}

@@ -111,6 +111,7 @@ import { operatorBenchmarkPreset, operatorEndpoints, parseOperatorSearch } from 
 import {
   applyBenchmarkPreset,
   BUILD_YOUR_OWN_DEF,
+  LOCAL_TEST_DEF,
   PRESET_COMPARISON_DEFS,
   PRESET_COMPARISON_GROUP_LABEL,
   cloudCompareProtocolHint,
@@ -123,7 +124,6 @@ import {
   recipeShowsEndpointPickers,
   recipeShowsSharedProtocolPicker,
   wizardStepVisible,
-  type BenchmarkPresetDef,
   type BenchmarkPresetId,
 } from "./benchmarkPresets";
 import { SetupStepFrame } from "./SetupStepFrame";
@@ -306,7 +306,7 @@ function RecipeCard({
   comingSoon = false,
   onSelect,
 }: {
-  preset: Pick<BenchmarkPresetDef, "id" | "label" | "hint">;
+  preset: { id: string; label: string; hint: string };
   selected: boolean;
   disabled: boolean;
   comingSoon?: boolean;
@@ -1069,6 +1069,9 @@ function App() {
       setMediaPath(DEVICE_BROWSER_MEDIA);
       setMediaLabel("Browser camera");
       setComputeVmaf(false);
+    }
+    if (id === "local-test") {
+      setComputeVmaf(true);
     }
     setEndpoints(plan.endpoints);
   }
@@ -2302,6 +2305,15 @@ function App() {
                         />
                       </div>
                     ) : null}
+                    <div className="recipe-custom-group">
+                      <h4 className="recipe-preset-group-label">This Mac</h4>
+                      <RecipeCard
+                        preset={LOCAL_TEST_DEF}
+                        selected={activePresetId === LOCAL_TEST_DEF.id}
+                        disabled={bootstrapping || !apiOnline || loading}
+                        onSelect={handleBenchmarkPreset}
+                      />
+                    </div>
                   </div>
                   {lockedRecipeSummary ? (
                     <p className="field-hint recipe-locked-summary">{lockedRecipeSummary}</p>

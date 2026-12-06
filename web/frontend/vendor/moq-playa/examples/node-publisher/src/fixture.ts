@@ -17,7 +17,7 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-/** One track in the fixture manifest. Field names align with @moqt/msf's
+/** One track in the fixture manifest. Field names align with @openmoq/msf's
  *  CatalogBuilderTrack so the publisher can map 1:1 into buildCatalog(). */
 export interface FixtureTrack {
   /** MoQT track name (and the fixture subdirectory name), e.g. "video-720". */
@@ -40,6 +40,13 @@ export interface FixtureTrack {
   readonly bitrate?: number;
   readonly samplerate?: number;
   readonly channelConfig?: string;
+  readonly altGroup?: number;
+  /** Override the fixture's default program for this track (zero is valid). */
+  readonly renderGroup?: number;
+  /** LOC media-time fixtures may retain the on-disk presentation origin. Pacing stays relative. */
+  readonly preserveMediaTimeOrigin?: boolean;
+  readonly lang?: string;
+  readonly label?: string;
 }
 
 /** The fixture's manifest.json. */

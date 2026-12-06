@@ -14,7 +14,7 @@
  *     number — e.g. "responses omit the Request ID").
  *
  * Stream topology (bidi control vs uni-pair + per-request bidi) is intentionally
- * NOT implemented here — it belongs to the I/O layer (`@moqt/webtransport`),
+ * NOT implemented here — it belongs to the I/O layer (`@openmoq/webtransport`),
  * keeping this package sans-I/O. The capability *flags* describe whether a draft
  * uses those mechanisms, but the wiring lives in the adapter.
  *
@@ -25,6 +25,7 @@ import { createControlCodec, type ControlCodec } from './control/codec.js';
 import { createDataCodec, type DataCodec } from './data/data-codec.js';
 import { getRequestPolicy, type RequestPolicy } from './session/request-policy.js';
 import type { DraftVersion } from './versions.js';
+import { DEFAULT_DRAFT_VERSION, isRequestStreamDraft } from './versions.js';
 
 /**
  * Coarse, session/adapter-facing per-draft semantic facts.
@@ -34,7 +35,7 @@ import type { DraftVersion } from './versions.js';
  * key off so they branch on a named capability instead of re-deriving intent
  * from a bare `_draftVersion === N` check. The flags describe the draft-18
  * topology inversion without implementing it here (topology I/O is in
- * `@moqt/webtransport`).
+ * `@openmoq/webtransport`).
  */
 export interface ProfileCapabilities {
   /**
@@ -97,14 +98,14 @@ const D18_CAPABILITIES: ProfileCapabilities = {
 
 /** Resolve the {@link ProfileCapabilities} for a draft version. */
 function getCapabilities(version: DraftVersion): ProfileCapabilities {
-  return version === 18 ? D18_CAPABILITIES : LEGACY_CAPABILITIES;
+  return isRequestStreamDraft(version) ? D18_CAPABILITIES : LEGACY_CAPABILITIES;
 }
 
 /**
  * Resolve the {@link ProtocolProfile} for a draft version.
- * @param version Draft version (default: 16). Drafts 14, 16, and 18 are wired.
+ * @param version Draft version (default: {@link DEFAULT_DRAFT_VERSION}). Drafts 14, 16, 18, 22 and 23 are wired.
  */
-export function getProtocolProfile(version: DraftVersion = 16): ProtocolProfile {
+export function getProtocolProfile(version: DraftVersion = DEFAULT_DRAFT_VERSION): ProtocolProfile {
   return {
     version,
     control: createControlCodec(version),

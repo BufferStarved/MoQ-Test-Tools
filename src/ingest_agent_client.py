@@ -42,6 +42,7 @@ class RemoteVmafResult:
     reference_path: str = ""
     log_path: str = ""
     error: Optional[str] = None
+    computed_on: str = ""
 
 
 def _token_for_stack_host(host: str) -> Optional[str]:
@@ -135,6 +136,14 @@ def vmaf_availability_for_endpoint(
     ``openmoq-fmp4-record``. Missing that binary is how comparison CSVs
     end up with a blank quality column after the UI offered the checkbox.
     """
+    from local_stack import is_local_publish_url
+
+    if is_local_publish_url(endpoint_url):
+        from vmaf_score import libvmaf_available
+
+        if libvmaf_available():
+            return True, ""
+        return False, "ffmpeg libvmaf is not available on this machine"
     if not agent_url and preset_id:
         from destinations import ingest_agent_url_for_preset
 

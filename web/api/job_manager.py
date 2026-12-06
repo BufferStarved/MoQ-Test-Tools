@@ -37,6 +37,8 @@ from moq_publish import (
     is_device_browser_source,
 )
 from moq_relay_certs import fingerprint_for_relay_url
+from local_stack import is_local_publish_url
+from local_ingest_vmaf import score_local_ingest
 from quality_metrics import patch_summary_quality_leg
 from publisher_protocol import sample_to_dict
 from cloud_encode_slots import (
@@ -388,6 +390,8 @@ class JobManager:
 
     def _run_job(self, job_id: str, job: UploadJob) -> None:
         shared_url = ""
+        if not (job.source_media_path or "").strip():
+            job.source_media_path = job.media_path
         if job_can_join_shared_encode(job):
             try:
                 shared_url = attach_shared_encode(job, job.cancel_event)
@@ -434,7 +438,9 @@ class JobManager:
         result = None
 
         try:
-            if job.compute_vmaf_on_ingest:
+            if is_local_publish_url(job.destination.url) and job.compute_vmaf_on_ingest:
+                self._update(job_id, vmaf_status=VmafStatus.WAITING_FOR_UPLOAD.value, vmaf_error=None)
+            elif job.compute_vmaf_on_ingest:
                 threading.Thread(
                     target=self._prepare_remote_vmaf,
                     args=(job_id, job),
@@ -712,6 +718,95 @@ class JobManager:
         if record_error:
             self._update(job_id, vmaf_status=VmafStatus.FAILED.value, vmaf_error=record_error)
 
+    def _compute_local_vmaf(
+        self,
+        job_id: str,
+        job: UploadJob,
+        summary_path: Optional[str],
+        start_epoch: float,
+    ) -> None:
+        """Score MediaMTX's recording, or the MoQ publisher capture, on this Mac."""
+        self._update(job_id, vmaf_status=VmafStatus.COMPUTING.value, vmaf_error=None)
+        # MediaMTX closes the fMP4 a moment after the publisher exits.
+        time.sleep(1.5)
+        source = (job.source_media_path or "").strip()
+        published = (job.encoder_capture_path or "").strip()
+        protocol = (job.destination.protocol or "").lower()
+        shared = bool(
+            source
+            and os.path.isfile(source)
+            and (job.media_path or "").strip() != source
+        )
+        # A shared comparison encode replaces media_path with a live UDP URL,
+        # so each recording starts when that remux attaches, not at frame 0
+        # of the source file. Score the recording against the packets this
+        # leg published. WHIP cannot tee a capture, so that comparison would
+        # pair the wrong frames and report a fake low score.
+        if shared and protocol == "webrtc" and not (published and os.path.isfile(published)):
+            message = (
+                "WebRTC ingest VMAF needs an encoder capture to align the recording, "
+                "and WHIP cannot tee one."
+            )
+            if summary_path:
+                patch_summary_quality_leg(
+                    summary_path,
+                    "ingest",
+                    {"status": "failed", "computed_on": "local_recording", "error": message},
+                )
+            self._update(job_id, vmaf_status=VmafStatus.FAILED.value, vmaf_error=message)
+            return
+        if shared and protocol != "moq" and published and os.path.isfile(published):
+            reference = published
+        elif source and os.path.isfile(source):
+            reference = source
+        else:
+            reference = (job.vmaf_reference_capture_path or "").strip() or job.media_path
+        scored = score_local_ingest(
+            endpoint_url=job.destination.url,
+            protocol=job.destination.protocol,
+            reference_path=reference,
+            encoder_capture_path=job.encoder_capture_path or "",
+            start_epoch=start_epoch,
+        )
+        if scored.error or scored.vmaf_score is None:
+            if summary_path:
+                patch_summary_quality_leg(
+                    summary_path,
+                    "ingest",
+                    {
+                        "status": "failed",
+                        "computed_on": scored.computed_on or "local_recording",
+                        "error": scored.error or "Local ingest VMAF returned no score",
+                    },
+                )
+            self._update(
+                job_id,
+                vmaf_status=VmafStatus.FAILED.value,
+                vmaf_error=scored.error or "Local ingest VMAF returned no score",
+            )
+            return
+        if summary_path:
+            patch_summary_with_vmaf(
+                summary_path,
+                scored.vmaf_score,
+                extra={
+                    "computed_on": scored.computed_on or "local_recording",
+                    "vmaf_distorted_path": scored.distorted_path,
+                    "vmaf_reference_path": scored.reference_path,
+                    "psnr_db": scored.psnr_db,
+                    "ssim": scored.ssim,
+                    "vmaf_via": "local",
+                },
+            )
+        self._update(
+            job_id,
+            vmaf_status=VmafStatus.COMPLETED.value,
+            vmaf_score=scored.vmaf_score,
+            psnr_db=scored.psnr_db,
+            ssim=scored.ssim,
+            vmaf_error=None,
+        )
+
     def _compute_remote_vmaf(
         self,
         job_id: str,
@@ -722,8 +817,12 @@ class JobManager:
     ) -> None:
         with self._lock:
             record = self._jobs.get(job_id)
-            if record and record.vmaf_status == VmafStatus.FAILED.value and record.vmaf_error:
-                return
+        if record and record.vmaf_status == VmafStatus.FAILED.value and record.vmaf_error:
+            return
+
+        if is_local_publish_url(job.destination.url):
+            self._compute_local_vmaf(job_id, job, summary_path, start_epoch)
+            return
 
         if _is_zixi_provider(job.destination.ingest_provider or ""):
             stop_http_ts_capture_via_agent(
@@ -1126,6 +1225,13 @@ class JobManager:
             "moqx_publish_namespace_success": deltas.publish_namespace_success,
             "moqx_publish_received": latest.publish_received,
             "moqx_publish_done": latest.publish_done,
+            "moqx_fetch_success": deltas.fetch_success,
+            "moqx_cwnd_blocked": deltas.cwnd_blocked,
+            "moqx_datagrams_dropped_write": deltas.datagrams_dropped_write,
+            "moqx_persistent_congestion": deltas.persistent_congestion,
+            "moqx_pto": deltas.pto,
+            "moqx_object_ack_ms": poller.last_object_ack_ms,
+            "moqx_quic_rtt_ms": poller.last_quic_rtt_ms,
             "quic_packets_lost": deltas.quic_packet_loss,
             "net_loss_pct": loss_pct,
             "net_retrans_pct": retrans_pct,
@@ -1645,6 +1751,12 @@ def read_result_summary(csv_path: str) -> dict:
         "moqx_publish_namespace_success",
         "moqx_publish_received",
         "moqx_publish_done",
+        "moqx_fetch_success",
+        "moqx_cwnd_blocked",
+        "moqx_datagrams_dropped_write",
+        "moqx_persistent_congestion",
+        "moqx_pto",
+        "inbound_frames_in_error",
         "quic_packets_lost",
         "playback_stats_events",
         "playback_stall_count",

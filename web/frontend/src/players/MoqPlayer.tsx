@@ -235,6 +235,8 @@ export default function MoqPlayer({
     firstFrameAtMs: 0,
     firstFrameVideoSec: 0,
     lastFrameAtMs: 0,
+    captureAgeMs: null as number | null,
+    encodeToGlassMs: null as number | null,
   });
   const rebufferRef = useRef(new RebufferTracker());
   const goLiveRef = useRef({ atSec: 0, e2eMs: 0 });
@@ -437,7 +439,9 @@ export default function MoqPlayer({
           : 0,
         playback_rebuffer_sec: rebufferRef.current.totalSec,
         playback_error_count: lastErrorRef.current ? 1 : 0,
-        e2e_latency_ms: captureAnchoredE2eMs(),
+        playback_capture_age_ms: session.captureAgeMs ?? undefined,
+        playback_encode_to_glass_ms: session.encodeToGlassMs ?? undefined,
+        e2e_latency_ms: session.encodeToGlassMs ?? captureAnchoredE2eMs(),
         go_live_at_sec: goLiveRef.current.atSec,
         go_live_e2e_ms: goLiveRef.current.e2eMs,
         ...startupPhasesRef.current,
@@ -576,6 +580,8 @@ export default function MoqPlayer({
       firstFrameAtMs: 0,
       firstFrameVideoSec: 0,
       lastFrameAtMs: 0,
+      captureAgeMs: null,
+      encodeToGlassMs: null,
       sessionRestarts: 0,
     };
     // Remounts used to wipe rebuffer to 0 mid-run — restore per-job accum.
@@ -793,7 +799,9 @@ export default function MoqPlayer({
       pushDiag(
         mediaPackaging === "loc"
           ? `catalog_mode=relay catalog FETCH+subscribe then ${BROWSER_LOC_VIDEO_TRACK}${sourceHasAudio ? `+${BROWSER_LOC_AUDIO_TRACK}` : ""} (LOC live catalog, no knownTracks race, no injected catalog) draft=${draftVersion}`
-          : `catalog_mode=relay catalog subscribe AbsoluteStart{0,0} then ${OPENMOQ_VIDEO_TRACK}+${OPENMOQ_AUDIO_TRACK} (MSF-01 initDataList→initData, moqx one-shot) draft=${draftVersion}`,
+          : moqCatalogBootstrap(mediaPackaging, relayUrl) === "auto"
+            ? `catalog_mode=relay catalog SUBSCRIBE+Joining FETCH then ${OPENMOQ_VIDEO_TRACK}+${OPENMOQ_AUDIO_TRACK} (retained catalog) draft=${draftVersion}`
+            : `catalog_mode=relay catalog subscribe AbsoluteStart{0,0} then ${OPENMOQ_VIDEO_TRACK}+${OPENMOQ_AUDIO_TRACK} (MSF-01 initDataList→initData, moqx one-shot) draft=${draftVersion}`,
         true,
       );
       pushDiag(`publisher_forward=1 warmup=${PUBLISHER_WARMUP_MS / 1000}s`, true);
@@ -918,7 +926,7 @@ export default function MoqPlayer({
             // then subscribe media. CMAF still must not inject a canned init.
             // CMAF catalog is one-shot on moqx — joining FETCH empty-waits
             // forever; explicit subscribe accepts MSF-01 via AbsoluteStart.
-            catalogBootstrap: moqCatalogBootstrap(mediaPackaging),
+            catalogBootstrap: moqCatalogBootstrap(mediaPackaging, relayUrl),
             logLevel: "info",
             logger: {
               debug() {},
@@ -1045,6 +1053,8 @@ export default function MoqPlayer({
               firstFrameAtMs: sessionRef.current.firstFrameAtMs,
               firstFrameVideoSec: sessionRef.current.firstFrameVideoSec,
               lastFrameAtMs: sessionRef.current.lastFrameAtMs,
+              captureAgeMs: sessionRef.current.captureAgeMs,
+              encodeToGlassMs: sessionRef.current.encodeToGlassMs,
               sessionRestarts: sessionRef.current.sessionRestarts,
             };
             setIsReady(false);
@@ -1210,6 +1220,14 @@ export default function MoqPlayer({
           }
           sessionRef.current.bitrateBps = stats.bitrate;
           sessionRef.current.stallCount = Math.max(sessionRef.current.stallCount, stats.stallCount);
+          const captureAge = stats.captureTimestampAgeMs;
+          sessionRef.current.captureAgeMs =
+            typeof captureAge === "number" && Number.isFinite(captureAge) ? captureAge : null;
+          const glass = stats.videoPresentationObservation?.encodeToPresentationMs;
+          sessionRef.current.encodeToGlassMs =
+            typeof glass === "number" && Number.isFinite(glass) && glass > 0 && glass <= 120000
+              ? glass
+              : null;
           sessionRef.current.ttffMs = stats.timeToFirstFrameMs ?? sessionRef.current.ttffMs;
           if (mediaPackaging === "loc") {
             if (stats.framesRendered > 0) {

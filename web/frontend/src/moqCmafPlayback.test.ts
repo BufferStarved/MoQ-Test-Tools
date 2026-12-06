@@ -777,9 +777,24 @@ describe("cmafSubscribeOptions", () => {
 });
 
 describe("moqCatalogBootstrap", () => {
-  it("uses AbsoluteStart subscribe for one-shot CMAF catalogs on moqx", () => {
+  it("uses AbsoluteStart subscribe for one-shot CMAF catalogs on public moqx", () => {
     assert.equal(moqCatalogBootstrap("cmaf"), "subscribe");
+    assert.equal(
+      moqCatalogBootstrap("cmaf", "https://moq.example:14433/moq-relay"),
+      "subscribe",
+    );
     assert.equal(moqCatalogBootstrap("loc"), "auto");
+  });
+
+  it("uses joining FETCH for the retained catalog on a local moqx", () => {
+    assert.equal(
+      moqCatalogBootstrap("cmaf", "https://127.0.0.1:14433/moq-relay"),
+      "auto",
+    );
+    assert.equal(
+      moqCatalogBootstrap("cmaf", "https://localhost:14433/moq-relay"),
+      "auto",
+    );
   });
 });
 

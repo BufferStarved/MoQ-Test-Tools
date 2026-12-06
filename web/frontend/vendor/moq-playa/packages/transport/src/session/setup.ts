@@ -12,10 +12,12 @@
 import { varint, type Varint } from '../primitives/varint.js';
 import type { ControlMessage, ClientSetup, ServerSetup, Parameters, Setup, SetupOptionMap } from '../control/messages.js';
 import { SetupParam } from '../control/parameters.js';
-import { SetupOption18 } from '../control/codes-18.js';
+import { SetupOption18, SetupOption22, SetupOption23 } from '../control/codes-18.js';
+import { parseMaxControlMessageSize } from '../control/control-message-size.js';
 import type { DraftVersion } from '../control/codec.js';
 import { EndpointRole, type EndpointRoleValue, SessionState, type SessionStateValue } from './types.js';
 import { AliasType, parseAuthorizationToken, parseAuthorizationToken18, type AuthorizationToken } from '../control/auth-token.js';
+import { DEFAULT_DRAFT_VERSION, isDraft22, isDraft23, isRequestStreamDraft } from '../versions.js';
 
 /**
  * Error thrown for setup handshake violations.
@@ -57,6 +59,10 @@ export interface SetupResult {
    * @see draft-ietf-moq-transport-18 §10.3.1.3
    */
   readonly peerMaxAuthTokenCacheSize?: bigint;
+  /** draft-22 §9.1.7 MAX_REQUEST_UPDATES from the peer's SETUP (absent = 0, no limit). */
+  readonly peerMaxRequestUpdates?: bigint;
+  /** draft-23 §9.1.8 MAX_CONTROL_MESSAGE_SIZE from the peer's SETUP (absent = 65535). */
+  readonly peerMaxControlMessageSize?: bigint;
   /**
    * Parsed AUTHORIZATION_TOKEN parameters from the peer's setup message.
    * These are the raw parsed tokens — caller must process through AuthTokenCache.
@@ -108,7 +114,7 @@ export class SetupGate {
 
   constructor(
     private readonly role: EndpointRoleValue,
-    private readonly draftVersion: DraftVersion = 16,
+    private readonly draftVersion: DraftVersion = DEFAULT_DRAFT_VERSION,
     /**
      * Whether the underlying transport is WebTransport. Per §10.3.1.1/§10.3.1.2,
      * PATH and AUTHORITY MUST NOT be used over WebTransport — a received PATH /
@@ -148,7 +154,7 @@ export class SetupGate {
    * @throws {SetupError} If message violates handshake rules
    */
   validateMessage(msg: ControlMessage): void {
-    if (this.draftVersion === 18) {
+    if (isRequestStreamDraft(this.draftVersion)) {
       // draft-18: each side sends a single unified SETUP on its uni control
       // stream; the first message received before ESTABLISHED must be SETUP.
       if (this.state !== SessionState.ESTABLISHED && msg.type !== 'SETUP') {
@@ -203,6 +209,8 @@ export class SetupGate {
     // §10.3.1.3: vi64 (full uint64) — emitted as a vi64 Setup Option below.
     maxAuthTokenCacheSize?: bigint;
     authTokens?: Uint8Array[];
+    /** draft-22 §9.1.7: our MAX_REQUEST_UPDATES; ignored before draft 22. */
+    maxRequestUpdates?: bigint;
   } = {}): Setup {
     const enc = new TextEncoder();
     const setupOptions: SetupOptionMap = new Map();
@@ -220,6 +228,9 @@ export class SetupGate {
     }
     if (options.authTokens !== undefined && options.authTokens.length > 0) {
       setupOptions.set(BigInt(SetupOption18.AUTHORIZATION_TOKEN), options.authTokens);
+    }
+    if (options.maxRequestUpdates !== undefined && isDraft22(this.draftVersion)) {
+      setupOptions.set(BigInt(SetupOption22.MAX_REQUEST_UPDATES), [options.maxRequestUpdates]);
     }
     // Deliberately NO MAX_REQUEST_ID for draft-18.
     this.state = this.state === SessionState.IDLE ? SessionState.SETUP_PENDING : SessionState.ESTABLISHED;
@@ -267,6 +278,8 @@ export class SetupGate {
     // the raw bigint without folding it through the QUIC-varint range.
     let peerMaxAuthTokenCacheSize: bigint | undefined;
     let authTokens: AuthorizationToken[] | undefined;
+    let peerMaxRequestUpdates: bigint | undefined;
+    let peerMaxControlMessageSize: bigint | undefined;
 
     for (const [type, values] of options) {
       // §10.3 / §10.3.1: a known singleton Setup Option MUST NOT be repeated
@@ -298,6 +311,33 @@ export class SetupGate {
             .filter((v): v is Uint8Array => v instanceof Uint8Array)
             .map((v) => parseAuthorizationToken18(v));
           break;
+        case SetupOption22.MAX_REQUEST_UPDATES:
+          // A draft-18 peer would not send it; there it is an unknown option.
+          if (!isDraft22(this.draftVersion)) break;
+          if (values.length > 1) {
+            throw new SetupError('Repeated Setup Option MAX_REQUEST_UPDATES (singleton)', 'PROTOCOL_VIOLATION');
+          }
+          if (typeof first === 'bigint') peerMaxRequestUpdates = first;
+          break;
+        case SetupOption23.MAX_CONTROL_MESSAGE_SIZE: {
+          // draft-23 §9.1.8.
+          if (!isDraft23(this.draftVersion)) break;
+          if (values.length > 1) {
+            throw new SetupError('Repeated Setup Option MAX_CONTROL_MESSAGE_SIZE (singleton)', 'PROTOCOL_VIOLATION');
+          }
+          if (!(first instanceof Uint8Array)) break;
+          const size = parseMaxControlMessageSize(first);
+          if (size === 'malformed') {
+            throw new SetupError('MAX_CONTROL_MESSAGE_SIZE is not a single integer', 'KEY_VALUE_FORMATTING_ERROR');
+          }
+          if (size === 'too-small') {
+            throw new SetupError('MAX_CONTROL_MESSAGE_SIZE is below the minimum 65535', 'PROTOCOL_VIOLATION');
+          }
+          // We never send more than the default, which every peer accepts, so
+          // the peer's (larger) limit needs no further action.
+          peerMaxControlMessageSize = size;
+          break;
+        }
         // Unknown Setup Options are ignored (§10.3).
       }
     }
@@ -309,6 +349,8 @@ export class SetupGate {
       ...(authority !== undefined ? { authority } : {}),
       ...(peerMaxAuthTokenCacheSize !== undefined ? { peerMaxAuthTokenCacheSize } : {}),
       ...(authTokens !== undefined ? { authTokens } : {}),
+      ...(peerMaxRequestUpdates !== undefined ? { peerMaxRequestUpdates } : {}),
+      ...(peerMaxControlMessageSize !== undefined ? { peerMaxControlMessageSize } : {}),
     };
   }
 

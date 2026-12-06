@@ -1,7 +1,7 @@
 {
-  "name": "@moqt/loc",
-  "version": "0.5.7",
-  "description": "Low Overhead Media Container (LOC) codec for Media over QUIC (MoQ): parses and builds LOC header extensions and yields WebCodecs-ready media chunks.",
+  "name": "@openmoq/loc",
+  "version": "0.7.0",
+  "description": "Low Overhead Media Container (LOC) codec for Media over QUIC (MoQ): parses draft-04 and draft-01 LOC properties, emits either, and yields WebCodecs-ready media chunks.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
   "contributors": [
@@ -48,7 +48,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@moqt/transport": "file:../transport"
+    "@openmoq/transport": "file:../transport"
   },
   "scripts": {
     "build": "tsc && tsup",

@@ -43,7 +43,10 @@
  * @module
  */
 
-import type { CatalogState } from '@moqt/msf';
+import { MsfPayloadQueue } from './msf-payload.js';
+import { isDraft22, type DraftVersion } from '@openmoq/transport';
+import type { DataStreamTerminal } from '@openmoq/webtransport';
+import type { CatalogState } from '@openmoq/msf';
 
 /** Inactivity/progress deadline for an ACTIVE attempt (ms). Re-armed on every
  *  fetch object / FETCH_OK, and — in the waiting states — on live catalog
@@ -69,6 +72,7 @@ export interface CatalogObjectEvent {
   readonly location: { readonly group: bigint; readonly object: bigint };
   readonly kind: 'payload' | 'gap';
   readonly payload?: Uint8Array;
+  readonly prepare?: () => Uint8Array | Promise<Uint8Array>;
   /** Status-aware gap classification: Object-Does-Not-Exist vs EOR/EOG/EOT
    *  terminators. Only a MISSING status can mean "missing base"; a terminator
    *  is range accounting and never blocks anything. */
@@ -143,6 +147,8 @@ function classify(payload: Uint8Array): Classified {
     if (obj['deltaUpdate'] !== undefined) return { kind: 'msf-delta' };
     if ('streamingFormat' in obj) return { kind: 'independent', profile: 'cf01' };
     if (typeof obj['version'] === 'number') return { kind: 'independent', profile: 'msf00' };
+    // MSF-02 §5 retains the MSF-01 group-head and Joining FETCH rules.
+    if (obj['version'] === 'draft-02') return { kind: 'independent', profile: 'msf01' };
     if (typeof obj['version'] === 'string') return { kind: 'independent', profile: 'msf01' };
   }
   return { kind: 'independent', profile: 'unknown' };
@@ -176,7 +182,7 @@ interface Attempt {
 
 export class CatalogBootstrap {
   private readonly cb: CatalogBootstrapCallbacks;
-  private readonly draft: 14 | 16 | 18;
+  private readonly draft: DraftVersion;
 
   private _phase: BootstrapPhase = 'idle';
   private attemptSeq = 0;
@@ -185,7 +191,9 @@ export class CatalogBootstrap {
 
   /** SUBSCRIBE_OK largest location; null = explicitly none (empty track);
    *  undefined = not yet known. */
+  private readonly payloads = new MsfPayloadQueue();
   private largest: { group: bigint; object: bigint } | null | undefined = undefined;
+  private joinRefusedBeforeSubscribeOk = false;
 
   /** The group whose independent base is currently applied, and per-group
    *  applied-head bookkeeping for the group-aware delta rule. */
@@ -222,7 +230,7 @@ export class CatalogBootstrap {
    *  degradation. */
   private readonly strict: boolean;
 
-  constructor(callbacks: CatalogBootstrapCallbacks, options: { draft: 14 | 16 | 18; startMode?: 'joining' | 'legacy'; strict?: boolean }) {
+  constructor(callbacks: CatalogBootstrapCallbacks, options: { draft: DraftVersion; startMode?: 'joining' | 'legacy'; strict?: boolean }) {
     this.cb = callbacks;
     this.draft = options.draft;
     this.startMode = options.startMode ?? 'joining';
@@ -276,9 +284,52 @@ export class CatalogBootstrap {
   onSubscribeOk(largest: { group: bigint; object: bigint } | null): void {
     if (this.inert()) return;
     this.largest = largest;
+    if (this.joinRefusedBeforeSubscribeOk && this._phase === 'await-first-payload') {
+      this.joinRefusedBeforeSubscribeOk = false;
+      if (largest !== null) {
+        this.rungTransaction();
+        this.beginStandaloneAttempt('emulation', {
+          startGroup: largest.group, startObject: 0n, endGroupWholeOf: largest.group,
+        });
+      } else {
+        // Keep the suffix owned until reachReady() drains it before settlement.
+        const held = [...this.suffix].sort((a, b) => locCmp(a.location, b.location));
+        for (const entry of held) {
+          if (this.inert() || this.phase === 'live' || this.phase === 'fetching') break;
+          this.onLiveCatalogObject({ location: entry.location, kind: 'payload', payload: entry.payload }, entry.streamId);
+        }
+      }
+    }
     if (this.draft === 14 && this._phase === 'joining' && !this.attempt) {
       this.beginAttempt('joining');
     }
+    this.resolveEmptyFill();
+  }
+
+  /**
+   * draft-22 §3.4: the fill range never extends beyond Largest Object, and a
+   * range starting after it opens no fill stream. A SUBSCRIBE_OK without a
+   * Largest Object therefore means no fill will come: resolve the attempt as
+   * an empty track, as INVALID_RANGE does for a Joining FETCH.
+   */
+  private resolveEmptyFill(): void {
+    const attempt = this.attempt;
+    // `largest` is undefined until SUBSCRIBE_OK; null means it carried none.
+    if (!isDraft22(this.draft) || this.largest !== null) return;
+    if (!attempt || attempt.kind !== 'joining' || attempt.cancelled) return;
+    this.cb.log('[catalog-bootstrap] SUBSCRIBE_OK has no Largest Object: the track is empty, no fill will open');
+    this.onFetchError(attempt.id, 'invalid-range');
+  }
+
+  private prepareObject(event: CatalogObjectEvent, consume: (event: CatalogObjectEvent) => void, current: () => boolean): boolean {
+    if (!event.prepare) return this.payloads.defer(() => consume(event));
+    const { prepare, ...plain } = event;
+    this.payloads.run(prepare, payload => consume({ ...plain, payload }), error => {
+      const reason = `${event.location.group}:${event.location.object}: ${error.message}`;
+      if (this.cb.currentState() === null) this.fatal(reason);
+      else { this.deltaChainPoisoned = true; this.cb.onDegraded(reason); }
+    }, () => !this.inert() && current());
+    return true;
   }
 
   // ─── FETCH side (attempt-token-guarded) ───────────────────────────
@@ -287,6 +338,7 @@ export class CatalogBootstrap {
     if (this.inert()) return;
     const attempt = this.attempt;
     if (!attempt || attempt.id !== attemptId || attempt.cancelled) return; // retired attempt
+    if (this.prepareObject(event, e => this.onFetchObject(attemptId, e), () => this.attempt === attempt && !attempt.cancelled)) return;
     this.bumpInactivity();
 
     // Ordering: ascending over payloads, non-decreasing at marker→payload
@@ -325,11 +377,15 @@ export class CatalogBootstrap {
   }
 
   onFetchStreamClosed(attemptId: number, clean: boolean): void {
+    if (this.payloads.defer(() => this.onFetchStreamClosed(attemptId, clean))) return;
     if (this.inert()) return;
     const attempt = this.attempt;
     if (!attempt || attempt.id !== attemptId || attempt.cancelled) return;
     if (!clean) {
-      this.failAttempt('fetch stream reset');
+      // Only cleanliness is propagated here — a reset, our own discard, and a
+      // read failure all arrive as the same `false`, so the diagnostic must
+      // not name a cause it was not told.
+      this.failAttempt('fetch stream did not finish cleanly');
       return;
     }
     attempt.finClean = true;
@@ -358,6 +414,18 @@ export class CatalogBootstrap {
       this.disarmInactivity();
       return;
     }
+    if (kind === 'refused' && attempt.kind === 'joining' && this.largest == null
+        && !this.strict && !(this.doneReason !== null && this.drained)) {
+      // A refused pending join does not prove the live subscription failed.
+      // Wait for its history boundary, or its first live base on an empty track,
+      // before replacing it. Silence still advances the bounded failure ladder.
+      const awaitingResponse = this.largest === undefined;
+      this.rungTransaction();
+      this.joinRefusedBeforeSubscribeOk = awaitingResponse;
+      this._phase = 'await-first-payload';
+      this.armInactivity();
+      return;
+    }
     this.failAttempt(`fetch ${kind}`);
   }
 
@@ -365,8 +433,13 @@ export class CatalogBootstrap {
 
   onLiveCatalogObject(event: CatalogObjectEvent, streamId: bigint): void {
     if (this.inert()) return;
+    if (this.prepareObject(event, e => this.onLiveCatalogObject(e, streamId), () => true)) return;
     this.bumpInactivity();
     if (event.kind === 'gap') return; // accounting only on the live side too
+    if (this.joinRefusedBeforeSubscribeOk && this._phase === 'await-first-payload') {
+      this.bufferSuffix(event.location, event.payload!, streamId);
+      return;
+    }
 
     switch (this._phase) {
       case 'ready':
@@ -431,7 +504,8 @@ export class CatalogBootstrap {
     }
   }
 
-  onLiveStreamEvent(streamId: bigint, kind: 'header' | 'fin' | 'reset'): void {
+  onLiveStreamEvent(streamId: bigint, kind: 'header' | DataStreamTerminal): void {
+    if (kind !== 'header' && this.payloads.defer(() => this.onLiveStreamEvent(streamId, kind))) return;
     if (this.inert()) return;
     // Clean-FIN evidence exists for the retained chain, i.e. for streams that
     // contributed SUFFIX entries. In the live steady state nothing is buffered,
@@ -442,6 +516,9 @@ export class CatalogBootstrap {
       if (!this.suffixStreams.has(streamId)) this.suffixStreams.set(streamId, undefined);
       return;
     }
+    // Only a peer FIN is positive evidence. A reset and our OWN discard are
+    // both non-clean, and they are kept distinct so a local teardown is never
+    // reported as a peer action.
     if (!this.suffixStreams.has(streamId)) return;
     this.suffixStreams.set(streamId, kind === 'fin');
   }
@@ -467,6 +544,7 @@ export class CatalogBootstrap {
   }
 
   onSubscriptionDrained(): void {
+    if (this.payloads.defer(() => this.onSubscriptionDrained())) return;
     if (this.inert()) return;
     this.drained = true;
     if (this.doneReason === null) return;
@@ -523,6 +601,7 @@ export class CatalogBootstrap {
     this._phase = 'fetching';
     if (kind === 'joining') this.cb.issueJoiningFetch(this.attempt.id);
     this.armInactivity();
+    if (kind === 'joining') this.resolveEmptyFill();
   }
 
   /** First-payload / prefix ingestion with the profile-specific base rules. */
@@ -798,6 +877,7 @@ export class CatalogBootstrap {
     this._phase = 'ready';
     this.disarmInactivity();
     this.cb.onReady(state);
+    if (this.inert()) return;
     this._phase = 'live';
     // Release the held suffix in ascending location order through the dedup.
     const held = this.suffix.sort((a, b) => locCmp(a.location, b.location));
@@ -815,7 +895,7 @@ export class CatalogBootstrap {
     // examined. A staged-recovery candidate must adopt here, not at onReady: a
     // malformed suffix delta between the two must abort the transaction, never
     // degrade an already-adopted snapshot.
-    this.cb.onReadySettled?.();
+    if (!this.inert()) this.cb.onReadySettled?.();
   }
 
   private bufferSuffix(location: { group: bigint; object: bigint }, payload: Uint8Array, streamId: bigint): void {
@@ -833,6 +913,7 @@ export class CatalogBootstrap {
    *  retire+cancel the old fetch, reset the manager and applied state,
    *  RETAIN the buffered suffix. */
   private rungTransaction(): void {
+    this.joinRefusedBeforeSubscribeOk = false;
     if (this.attempt && !this.attempt.cancelled) {
       this.attempt.cancelled = true;
       this.cb.cancelFetch();

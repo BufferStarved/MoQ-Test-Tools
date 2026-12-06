@@ -1,3 +1,5 @@
+import { createConnectionStatsSource } from '@openmoq/webtransport/stats';
+import { broadcastStatsOptions, formatPublisherStats } from '../shared/publisher-stats.js';
 /**
  * Broadcast example — publish camera/screen to a MoQ relay.
  *
@@ -13,11 +15,12 @@
  * @module
  */
 
-import { MoqtConnection } from '@moqt/webtransport';
-import { varint } from '@moqt/transport';
+import { MoqtConnection } from '@openmoq/webtransport';
+import { varint } from '@openmoq/transport';
 import { BroadcastSession } from './broadcast-session.js';
 import type { BroadcastSessionConnection } from './broadcast-session.js';
 import { BroadcastAttempt } from './broadcast-attempt.js';
+import { createBroadcastAuthorization } from './authorization.js';
 import type { AttemptResources } from './broadcast-attempt.js';
 import { log } from '../shared/log.js';
 import { namespace, certHash, draftVersion } from '../shared/cert.js';
@@ -35,6 +38,8 @@ const params = new URLSearchParams(window.location.search);
 const videoCodec = params.get('codec') ?? 'avc1.42001f'; // Baseline Level 3.1 (720p)
 const videoBitrate = parseInt(params.get('bitrate') ?? '2000', 10) * 1000;
 const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
+const locParam = params.get('loc');
+const locVersion = locParam === '1' ? 1 : locParam === '5' ? 5 : 4;
 
 // ─── Settings modal ──────────────────────────────────────────────────
 
@@ -45,6 +50,7 @@ const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
   const sNs = document.getElementById('s-ns') as HTMLInputElement;
   const sHash = document.getElementById('s-hash') as HTMLInputElement;
   const sVersion = document.getElementById('s-version') as HTMLSelectElement;
+  const sLoc = document.getElementById('s-loc') as HTMLSelectElement;
   const sCodec = document.getElementById('s-codec') as HTMLSelectElement;
   const sBitrate = document.getElementById('s-bitrate') as HTMLInputElement;
   const sKeyframe = document.getElementById('s-keyframe') as HTMLInputElement;
@@ -74,6 +80,7 @@ const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
     sNs.value = params.get('ns') ?? 'live';
     sHash.value = params.get('hash') ?? '';
     sVersion.value = params.get('v') ?? '';
+    sLoc.value = params.get('loc') ?? '4';
     sCodec.value = videoCodec;
     sBitrate.value = String(videoBitrate / 1000);
     sKeyframe.value = String(keyframeInterval);
@@ -94,6 +101,7 @@ const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
     if (ns && ns !== 'live') np.set('ns', ns);
     if (sHash.value.trim()) np.set('hash', sHash.value.trim());
     if (sVersion.value) np.set('v', sVersion.value);
+    if (sLoc.value !== '4') np.set('loc', sLoc.value);
     if (sCodec.value !== 'avc1.42001f') np.set('codec', sCodec.value);
     if (sBitrate.value !== '2000') np.set('bitrate', sBitrate.value);
     if (sKeyframe.value !== '60') np.set('keyframe', sKeyframe.value);
@@ -106,6 +114,8 @@ const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
 
 const preview = document.getElementById('preview') as HTMLVideoElement;
 const statusEl = document.getElementById('status')!;
+const statsEl = document.getElementById('publish-stats')!;
+statsEl.textContent = formatPublisherStats(new Map());
 const viewerCard = document.getElementById('viewer-card')!;
 const shareBtn = document.getElementById('share-btn')!;
 const shareBackdrop = document.getElementById('share-backdrop')!;
@@ -123,6 +133,17 @@ const statResContainer = document.getElementById('stat-res-container')!;
 const startCameraBtn = document.getElementById('start-camera') as HTMLButtonElement;
 const startScreenBtn = document.getElementById('start-screen') as HTMLButtonElement;
 const stopBtn = document.getElementById('stop') as HTMLButtonElement;
+const authEnabled = document.getElementById('auth-enabled') as HTMLInputElement;
+const authProfile = document.getElementById('auth-profile') as HTMLSelectElement;
+const authToken = document.getElementById('auth-token') as HTMLInputElement;
+
+function updateAuthorizationControls(busy = false): void {
+  authEnabled.disabled = busy;
+  authProfile.disabled = busy || !authEnabled.checked;
+  authToken.disabled = busy || !authEnabled.checked;
+}
+authEnabled.addEventListener('change', () => updateAuthorizationControls());
+updateAuthorizationControls();
 
 // MoQ state. Everything a broadcast touches — capture, encoders, connection,
 // media publisher, alias allocator, audio settings — is owned by the
@@ -163,6 +184,14 @@ startScreenBtn.addEventListener('click', () => startBroadcast('screen'));
 stopBtn.addEventListener('click', stopBroadcast);
 
 async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
+  let authorization: ReturnType<typeof createBroadcastAuthorization>;
+  try {
+    authorization = createBroadcastAuthorization({ enabled: authEnabled.checked, profile: authProfile.value, token: authToken.value });
+  } catch (err) {
+    statusEl.textContent = (err as Error).message;
+    return;
+  }
+  updateAuthorizationControls(true);
   startCameraBtn.disabled = true;
   startScreenBtn.disabled = true;
   stopBtn.disabled = false;
@@ -285,7 +314,10 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       ctx.onCancel(() => {
         try { (transport as unknown as { close(): void }).close(); } catch { /* already closed */ }
       });
-      await conn.connect(transport, { maxRequestId: varint(100) });
+      await conn.connect(transport, {
+        maxRequestId: varint(100),
+        ...(authorization ? { authorization: { ...authorization, relayUrl } } : {}),
+      });
       ctx.throwIfCancelled();
       const negotiatedDraft = conn.draftVersion;
       log(`Session established (draft-${negotiatedDraft}).`);
@@ -302,6 +334,7 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         publisher: {
           wrapInt: (n) => varint(n),
           draft: negotiatedDraft,
+          locVersion,
           onError: (context, err) => log(`Failed ${context}: ${(err as Error)?.message ?? err}`),
           onCounts: (videoFrames, audioChunks) => {
             if (videoFrames % 30 === 0) {
@@ -319,6 +352,16 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         onSessionClosed: () => { if (currentAttempt === attempt) void stopBroadcast(); },
       }), (sess) => sess.shutdown());
 
+      const stats = createConnectionStatsSource(conn, broadcastStatsOptions(namespace.split('/'), {
+        catalog: () => session.publishedCatalog, publisher: session.publisher, capture: capture!, video: videoEncoder!, audio: audioEncoder,
+      }));
+      const timer = setInterval(() => {
+        void stats.getStats().then(report => {
+          if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(report);
+        }).catch(() => { if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(new Map()); });
+      }, 1000);
+      ctx.onCancel(() => clearInterval(timer));
+
       // No await between connect resolution and these assignments — nothing
       // can be missed. Handlers reference only this attempt's session.
       conn.onClose = (error, reason) => {
@@ -330,6 +373,14 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       };
       conn.onSubscribe = (requestId, _ns, trackName) => {
         session.handleSubscribe(requestId, new TextDecoder().decode(trackName));
+      };
+      conn.onFetch = (requestId) => session.handleFetch(requestId);
+      conn.onSubscribeClosed = (requestId) => session.handleSubscribeClosed(requestId);
+      const logMessage = conn.onMessage;
+      conn.onMessage = (message) => {
+        // Draft-14/16 use UNSUBSCRIBE; draft-18 uses onSubscribeClosed (§5.1.1).
+        if (message.type === 'UNSUBSCRIBE') session.handleSubscribeClosed(message.requestId);
+        logMessage?.(message);
       };
       return session;
     },
@@ -371,10 +422,12 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
 
       // 6. Wire capture → encoder
       capture!.onVideoFrame = (frame) => {
+        mediaPublisher.observeCaptureTimestamp('video', frame.timestamp);
         ve.encode(frame);
         frame.close();
       };
       capture!.onAudioData = (data) => {
+        mediaPublisher.observeCaptureTimestamp('audio', data.timestamp);
         audioEncoder?.encode(data);
         data.close();
       };
@@ -426,6 +479,7 @@ async function stopBroadcast(): Promise<void> {
 }
 
 function resetBroadcastUi(): void {
+  statsEl.textContent = formatPublisherStats(new Map());
   preview.srcObject = null;
   statusEl.textContent = 'Ready';
   liveBadge.classList.remove('visible');
@@ -436,4 +490,5 @@ function resetBroadcastUi(): void {
   startCameraBtn.disabled = false;
   startScreenBtn.disabled = false;
   stopBtn.disabled = true;
+  updateAuthorizationControls();
 }

@@ -388,7 +388,8 @@ def build_latency_budget(
     packaging buffer). Callers must not paper over a missing instrument with a
     default of 0.
 
-    ``publish_transit_ms`` has no producer yet on any protocol. It used to be
+    ``publish_transit_ms`` is the moqx object-ack interval mean on MoQ, and
+    ``None`` everywhere else. It used to be
     fed ``upload_latency_ms``, which is a *one-shot startup* measurement
     (encoder-ready → first confirmed publish); adding that constant into every
     steady-state sample inflated ``accounted_ms`` for the whole run — the SRT

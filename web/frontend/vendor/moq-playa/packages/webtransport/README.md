@@ -2,17 +2,27 @@
      Content derives from this package's package.json (name, description).
      Run `node scripts/generate-package-readmes.mjs --write` after editing it. -->
 
-# @moqt/webtransport
+# @openmoq/webtransport
 
-Media over QUIC Transport (MoQT) session over WebTransport — the WebTransport binding for @moqt/transport.
+Media over QUIC Transport (MoQT) session over WebTransport — the WebTransport binding for @openmoq/transport.
 
 Part of [Playa](https://github.com/openmoq/moq-playa) — a TypeScript implementation of Media over QUIC (MoQ). See the [project README](https://github.com/openmoq/moq-playa#readme) for architecture and API documentation.
 
 ## Install
 
 ```sh
-npm install @moqt/webtransport
+npm install @openmoq/webtransport
 ```
+
+## Connection statistics (experimental)
+
+Import createConnectionStatsSource from @openmoq/webtransport/stats and await source.getStats() for a detached, on-demand report of transport, session, receive subscription and publication entries. No timers are installed. See [the stats contract](https://github.com/openmoq/moq-playa/blob/main/packages/webtransport/STATS.md) for application entries, units, caching and final values after close.
+
+## Terminal delivery
+
+Subscriptions drain late objects after PUBLISH_DONE by default, for every status. A default subscription ends immediately if a live sibling shares its alias. Otherwise, they finish once an exact Stream Count (including zero) is processed, or at max(terminatedAliasTtlMs, effective delivery timeout); remaining streams are cancelled.
+
+Use terminalDelivery: 'discard' to cancel immediately and discard late arrivals. Unsubscribe stops that request’s delivery and awaits its cleanup and onDrained; shared streams remain for other subscribers. Explicit terminalDelivery: 'drain' keeps timeout-only completion unless terminalDeliveryCompletion: 'streams' is supplied. Explicit drain retains the timeout for zero counts. Status selection and onDrained still require explicit 'drain'.
 
 ## License
 

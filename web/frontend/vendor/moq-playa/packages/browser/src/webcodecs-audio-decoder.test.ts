@@ -21,6 +21,8 @@ describe('WebCodecsAudioDecoder', () => {
     decodeQueueSize: number;
     output: (data: unknown) => void;
     error: (error: DOMException) => void;
+    lastConfig?: AudioDecoderConfig | undefined;
+    decoded: unknown[];
   }>;
 
   beforeEach(() => {
@@ -28,10 +30,12 @@ describe('WebCodecsAudioDecoder', () => {
     createdDecoders = [];
 
     class MockAudioDecoder {
-      state: AudioDecoderState = 'unconfigured';
+      state: AudioDecoder['state'] = 'unconfigured';
       decodeQueueSize = 0;
       readonly output: (data: unknown) => void;
       readonly error: (error: DOMException) => void;
+      lastConfig: AudioDecoderConfig | undefined;
+      decoded: unknown[] = [];
 
       constructor(init: { output: (data: unknown) => void; error: (error: DOMException) => void }) {
         this.output = init.output;
@@ -39,11 +43,13 @@ describe('WebCodecsAudioDecoder', () => {
         createdDecoders.push(this);
       }
 
-      configure(): void {
+      configure(config: AudioDecoderConfig): void {
         this.state = 'configured';
+        this.lastConfig = config;
       }
 
       decode(chunk: unknown): void {
+        this.decoded.push(chunk);
         decodeSpy(chunk);
       }
 
@@ -64,9 +70,9 @@ describe('WebCodecsAudioDecoder', () => {
   });
 
   /** Opus (non-AAC) sidesteps ADTS wrapping — payload bytes are irrelevant here. */
-  function configuredDecoder(): WebCodecsAudioDecoder {
+  function configuredDecoder(codec = 'opus', config: Uint8Array = new Uint8Array(0)): WebCodecsAudioDecoder {
     const decoder = new WebCodecsAudioDecoder();
-    decoder.configure(new Uint8Array(0), 'opus', 48000, 2);
+    decoder.configure(config, codec, 48000, 2);
     return decoder;
   }
 
@@ -74,7 +80,7 @@ describe('WebCodecsAudioDecoder', () => {
     return { type: 'key', timestamp, duration: 20_000, data: new Uint8Array([1, 2, 3]) };
   }
 
-  it('pairs each decoder output with its submitted render time (FIFO)', () => {
+  it('pairs each decoder output with its submitted timestamp and render time', () => {
     const decoder = configuredDecoder();
     const received: number[] = [];
     decoder.onData = (_data, renderTimeUs) => received.push(renderTimeUs);
@@ -84,13 +90,55 @@ describe('WebCodecsAudioDecoder', () => {
     decoder.decode(chunk(3), 300);
 
     const mock = createdDecoders[0]!;
-    mock.output({});
-    mock.output({});
-    mock.output({});
+    mock.output({ timestamp: 1 });
+    mock.output({ timestamp: 2 });
+    mock.output({ timestamp: 3 });
 
     expect(received).toEqual([100, 200, 300]);
   });
 
+  it('does not shift later render times when priming consumes the first input without an output', () => {
+    const decoder = configuredDecoder('mp4a.40.2'), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    decoder.decode(chunk(0), 100_000); decoder.decode(chunk(20_000), 120_000); decoder.decode(chunk(40_000), 140_000);
+    createdDecoders[0]!.output({ timestamp: 20_000 }); createdDecoders[0]!.output({ timestamp: 40_000 });
+    expect(times).toEqual([120_000, 140_000]); decoder.destroy();
+  });
+  it('does not consume the next input timing when one chunk yields multiple outputs', () => {
+    const decoder = configuredDecoder(), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    decoder.decode(chunk(0), 100_000); decoder.decode(chunk(20_000), 120_000);
+    createdDecoders[0]!.output({ timestamp: 0 }); createdDecoders[0]!.output({ timestamp: 0 });
+    createdDecoders[0]!.output({ timestamp: 20_000 });
+    expect(times).toEqual([100_000, 100_000, 120_000]); decoder.destroy();
+  });
+  it('advances the render time by the native priming-trim timestamp offset', () => {
+    const decoder = configuredDecoder(), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    decoder.decode(chunk(0), 100_000); createdDecoders[0]!.output({ timestamp: 5_000 });
+    expect(times).toEqual([105_000]); decoder.destroy();
+  });
+  it('pairs repeated PTS with their schedules in submission order without claiming identity', () => {
+    const decoder = configuredDecoder(), times: number[] = [], tokens: unknown[] = [];
+    decoder.onData = (_data, time, token) => { times.push(time); tokens.push(token); };
+    decoder.decode(chunk(0), 100_000, {}); decoder.decode(chunk(0), 200_000, {});
+    createdDecoders[0]!.output({ timestamp: 0 }); createdDecoders[0]!.output({ timestamp: 0 });
+    expect(times).toEqual([100_000, 200_000]); expect(tokens).toEqual([undefined, undefined]); decoder.destroy();
+  });
+  it('keeps render times when chunks carry no capture timestamp (all 0) and outputs interleave', () => {
+    const decoder = configuredDecoder('mp4a.40.2'), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    for (let i = 0; i < 5; i++) { decoder.decode(chunk(0), 100_000 + i * 20_000); createdDecoders[0]!.output({ timestamp: 0 }); }
+    expect(times).toEqual([100_000, 120_000, 140_000, 160_000, 180_000]); decoder.destroy();
+  });
+  it('pairs decoder-synthesized output timestamps with jittered capture timestamps', () => {
+    const decoder = configuredDecoder('mp4a.40.2'), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    const jittered = [0, 20_002, 39_998, 60_001, 79_999];
+    jittered.forEach(ts => decoder.decode(chunk(ts), 1_000_000 + ts));
+    jittered.forEach((_ts, i) => createdDecoders[0]!.output({ timestamp: i * 20_000 }));
+    expect(times).toEqual(jittered.map(ts => 1_000_000 + ts)); decoder.destroy();
+  });
   it('clears queued render times on decode error — outputs after recovery use fresh times', () => {
     const decoder = configuredDecoder();
     const received: number[] = [];
@@ -102,7 +150,7 @@ describe('WebCodecsAudioDecoder', () => {
     decoder.decode(chunk(1), 100);
     decoder.decode(chunk(2), 200);
     decoder.decode(chunk(3), 300);
-    createdDecoders[0]!.output({});
+    createdDecoders[0]!.output({ timestamp: 1 });
     expect(received).toEqual([100]);
 
     // Decoder dies — chunks 2 and 3 die with it. Their queued render
@@ -113,7 +161,7 @@ describe('WebCodecsAudioDecoder', () => {
     expect(createdDecoders).toHaveLength(2); // recreated
 
     decoder.decode(chunk(4), 999);
-    createdDecoders[1]!.output({});
+    createdDecoders[1]!.output({ timestamp: 4 });
 
     expect(received).toEqual([100, 999]);
   });
@@ -140,6 +188,70 @@ describe('WebCodecsAudioDecoder', () => {
     expect(received[0]).toBe(fakeAudioData); // same object, timestamp untouched
   });
 
+  it('pairs output after an Audio Config change with the new chunk render time', () => {
+    const decoder = configuredDecoder('mp4a.40.2', Uint8Array.from([0x12, 0x10]));
+    const received: number[] = [];
+    decoder.onData = (_data, renderTimeUs) => received.push(renderTimeUs);
+    decoder.decode(chunk(0), 100_000);
+    decoder.decode(chunk(20_000), 120_000);
+    createdDecoders[0]!.output({ timestamp: 0 });
+
+    decoder.configure(Uint8Array.from([0x11, 0x90]), 'mp4a.40.2', 48000, 2);
+    decoder.decode(chunk(40_000), 140_000);
+    createdDecoders[1]!.output({ timestamp: 40_000 });
+
+    expect(received).toEqual([100_000, 140_000]);
+    decoder.destroy();
+  });
+
+  it('ignores retired decoder callbacks without consuming the new render time', () => {
+    const decoder = configuredDecoder('mp4a.40.2', Uint8Array.of(0x12, 0x10));
+    const received: number[] = [];
+    const onError = vi.fn();
+    decoder.onData = (_data, time) => received.push(time);
+    decoder.onError = onError;
+    decoder.configure(Uint8Array.of(0x11, 0x90), 'mp4a.40.2', 48000, 2);
+    decoder.decode(chunk(20_000), 120_000);
+    const retiredData = { close: vi.fn() };
+    createdDecoders[0]!.output(retiredData);
+    createdDecoders[0]!.error(new DOMException('late failure'));
+    expect(retiredData.close).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    expect(createdDecoders).toHaveLength(2);
+    createdDecoders[1]!.output({ timestamp: 20_000 });
+    expect(received).toEqual([120_000]);
+    decoder.destroy();
+  });
+
+  it('keeps Audio Config through reset and error recovery', () => {
+    const description = Uint8Array.of(0x12, 0x10);
+    const decoder = configuredDecoder('mp4a.40.2', description);
+    decoder.reset();
+    expect(createdDecoders[1]!.lastConfig?.description).toEqual(description);
+    createdDecoders[1]!.error(new DOMException('decode failure'));
+    expect(createdDecoders[2]!.lastConfig?.description).toEqual(description);
+    decoder.decode(chunk(0), 0);
+    expect((createdDecoders[2]!.decoded[0] as MockEncodedAudioChunk).data).toEqual(chunk(0).data);
+    decoder.destroy();
+  });
+
+  it('does not recreate a decoder destroyed by its error callback', () => {
+    const decoder = configuredDecoder();
+    decoder.onError = () => decoder.destroy();
+    createdDecoders[0]!.error(new DOMException('decode failure'));
+    expect(createdDecoders).toHaveLength(1);
+  });
+
+  it('does not replace a new configuration installed by its error callback', () => {
+    const decoder = configuredDecoder();
+    const description = Uint8Array.of(0x11, 0x90);
+    decoder.onError = () => decoder.configure(description, 'mp4a.40.2', 48000, 2);
+    createdDecoders[0]!.error(new DOMException('decode failure'));
+    expect(createdDecoders).toHaveLength(2);
+    expect(createdDecoders[1]!.lastConfig?.description).toEqual(description);
+    decoder.destroy();
+  });
+
   it('resets and reports on decode queue overflow instead of dropping silently', () => {
     const decoder = configuredDecoder();
     const received: number[] = [];
@@ -160,7 +272,66 @@ describe('WebCodecsAudioDecoder', () => {
     // Recovery is immediate — the next frame decodes with a fresh render time.
     decoder.decode(chunk(2), 200);
     expect(decodeSpy).toHaveBeenCalledOnce();
-    createdDecoders[1]!.output({});
+    createdDecoders[1]!.output({ timestamp: 2 });
     expect(received).toEqual([200]);
+  });
+
+  it('registers timing before a synchronous native output', () => {
+    const decoder = configuredDecoder(), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    decodeSpy.mockImplementation((encoded: { timestamp: number }) => { createdDecoders[0]!.output({ timestamp: encoded.timestamp }); });
+    decoder.decode(chunk(0), 100_000); expect(times).toEqual([100_000]); decoder.destroy();
+  });
+  it('poisons timing when native submission throws instead of claiming a later output', () => {
+    const decoder = configuredDecoder(), times: number[] = [];
+    decoder.onData = (_data, time) => { times.push(time); };
+    decodeSpy.mockImplementationOnce(() => { throw Error('native submit'); });
+    expect(() => decoder.decode(chunk(0), 100_000)).toThrow('native submit');
+    createdDecoders[0]!.output({ timestamp: 0 }); expect(times).toEqual([0]); decoder.destroy();
+  });
+  it('does not submit to a decoder replaced by the encoded-chunk constructor', () => {
+    const decoder = configuredDecoder(), times: number[] = []; let reentered = false;
+    decoder.onData = (_data, time) => { times.push(time); };
+    vi.stubGlobal('EncodedAudioChunk', class extends MockEncodedAudioChunk {
+      constructor(init: ConstructorParameters<typeof MockEncodedAudioChunk>[0]) {
+        super(init); if (!reentered) { reentered = true; decoder.configure(new Uint8Array(), 'opus', 48000, 2); }
+      }
+    });
+    decoder.decode(chunk(0), 100_000); expect(decodeSpy).not.toHaveBeenCalled();
+    decoder.decode(chunk(20_000), 120_000); createdDecoders[1]!.output({ timestamp: 20_000 });
+    expect(times).toEqual([120_000]); decoder.destroy();
+  });
+  it('closes output whose timestamp accessor replaces the current decoder', () => {
+    const decoder = configuredDecoder(), output = vi.fn(); decoder.onData = output;
+    decoder.decode(chunk(0), 100_000);
+    const late = { get timestamp() { decoder.configure(new Uint8Array(), 'opus', 48000, 2); return 0; }, close: vi.fn() };
+    createdDecoders[0]!.output(late); expect(late.close).toHaveBeenCalledOnce(); expect(output).not.toHaveBeenCalled(); decoder.destroy();
+  });
+
+  describe('WebCodecsAudioDecoder — Audio Config description', () => {
+    it('passes non-empty config bytes as description and skips ADTS wrapping', () => {
+      const desc = Uint8Array.from([0x12, 0x10]);
+      const decoder = configuredDecoder('mp4a.40.2', desc);
+      const mock = createdDecoders[0]!;
+      expect(mock.lastConfig?.description).toEqual(desc);
+      decoder.decode({ type: 'key', timestamp: 0, data: Uint8Array.from([0xaa, 0xbb]) }, 0);
+      expect((mock.decoded[0] as { data: Uint8Array })?.data).toEqual(Uint8Array.from([0xaa, 0xbb]));
+    });
+
+    it('empty config keeps ADTS mode for AAC', () => {
+      const decoder = configuredDecoder('mp4a.40.2', new Uint8Array(0));
+      const mock = createdDecoders[0]!;
+      expect(mock.lastConfig?.description).toBeUndefined();
+
+      const payload = Uint8Array.from([0xaa, 0xbb, 0xcc]);
+      decoder.decode({ type: 'key', timestamp: 0, data: payload }, 0);
+
+      const wrapped = (mock.decoded[0] as { data: Uint8Array })?.data;
+      expect(wrapped).toBeDefined();
+      expect(wrapped!.length).toBe(payload.length + 7);
+      expect(wrapped![0]).toBe(0xff);
+      expect(wrapped![1]! & 0xf0).toBe(0xf0);
+      expect(wrapped!.subarray(7)).toEqual(payload);
+    });
   });
 });

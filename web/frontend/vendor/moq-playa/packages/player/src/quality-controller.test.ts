@@ -1,7 +1,7 @@
 /**
  * QualityController tests — red/green TDD.
  *
- * Uses @moqt/msf selection APIs (groupByAlt, selectTrack) for ABR.
+ * Uses @openmoq/msf selection APIs (groupByAlt, selectTrack) for ABR.
  * Responds to recovery actions by selecting lower quality tracks.
  *
  * @see draft-ietf-moq-msf-00 §5.1.19 (altGroup)
@@ -11,8 +11,21 @@
 
 import { describe, it, expect } from 'vitest';
 import { QualityController } from './quality-controller.js';
-import type { CatalogTrack, CatalogState } from '@moqt/msf';
-import type { ClockSource } from '@moqt/playback';
+import type { CatalogTrack, CatalogState } from '@openmoq/msf';
+import type { ClockSource } from '@openmoq/playback';
+
+it('refuses an ambiguous legacy commit without changing the selected identity', () => {
+  const base = createTestCatalog().tracks[0]!;
+  const first = { ...base, name: 'video', namespace: 'first' };
+  const second = { ...base, name: 'video', namespace: 'second' };
+  const controller = new QualityController();
+  controller.selectEligibleMembers({ videoLadder: [first, second], audioCandidates: [] }, { videoPin: second });
+  expect(controller.currentVideoTrack).toBe(second);
+  expect(() => controller.commitVideoTrack('video')).toThrow(/ambiguous/i);
+  expect(controller.currentVideoTrack).toBe(second);
+  controller.commitVideoTrackRef(first);
+  expect(controller.currentVideoTrack).toBe(first);
+});
 
 class MockClock implements ClockSource {
   private _now = 0;
@@ -78,6 +91,54 @@ function createTestCatalog(): CatalogState {
 }
 
 describe('QualityController', () => {
+  it('commits manual cross-codec quality changes within the selected view', () => {
+    const catalog = createTestCatalog();
+    catalog.tracks.push({ ...catalog.tracks[1]!, name: 'avc', codec: 'avc1.640028', bitrate: 100_000 });
+    const qc = new QualityController();
+    qc.selectInitialTracks(catalog);
+    qc.commitVideoTrack('avc');
+    expect(qc.currentVideoTrack?.name).toBe('avc');
+    expect(qc.alternatives.map(t => t.name)).toEqual(['avc']);
+    expect(qc.peekHigherVideoQuality()).toBeNull();
+    expect(qc.peekLowerVideoQuality()).toBeNull();
+  });
+  it('selects quality and constrains ABR within the requested video altGroup', () => {
+    const catalog = createTestCatalog();
+    catalog.tracks.push(
+      { ...catalog.tracks[0]!, name: 'portrait-high', altGroup: 0, bitrate: 2_000_000 },
+      { ...catalog.tracks[1]!, name: 'portrait-low', altGroup: 0, bitrate: 200_000 },
+    );
+    const qc = new QualityController();
+    const selected = qc.selectInitialTracks(catalog, { videoAltGroup: 0 });
+    expect(selected.video?.name).toBe('portrait-low');
+    expect(selected.audio?.name).toBe('audio');
+    expect(qc.allAlternatives.map(t => t.name)).toEqual(['portrait-high', 'portrait-low']);
+    expect(qc.increaseVideoQuality()?.name).toBe('portrait-high');
+    expect(qc.increaseVideoQuality()).toBeNull();
+    expect(qc.reduceVideoQuality()?.name).toBe('portrait-low');
+    expect(qc.reduceVideoQuality()).toBeNull();
+  });
+
+  it('applies resolution constraints after selecting the requested group', () => {
+    const catalog = createTestCatalog();
+    catalog.tracks.push({ ...catalog.tracks[1]!, name: 'portrait', altGroup: 9 });
+    const qc = new QualityController();
+    expect(qc.selectInitialTracks(catalog, { videoAltGroup: 9, videoConstraints: { maxHeight: 720 } }).video?.name).toBe('portrait');
+    expect(qc.allAlternatives.map(t => t.name)).toEqual(['portrait']);
+  });
+
+  it('does not fall back when the requested group has only unsupported packaging', () => {
+    const catalog = createTestCatalog();
+    catalog.tracks.push({ ...catalog.tracks[0]!, name: 'future', altGroup: 9, packaging: 'locmaf', locmafVersion: '9.9' });
+    expect(() => new QualityController().selectInitialTracks(catalog, { videoAltGroup: 9 })).toThrow('Unknown video altGroup: 9');
+  });
+
+  it('does not require a requested video group when video is disabled', () => {
+    const qc = new QualityController();
+    expect(qc.selectInitialTracks(createTestCatalog(), { videoAltGroup: 9, disableVideo: true }).video).toBeUndefined();
+    expect(qc.allAlternatives).toEqual([]);
+  });
+
   it('auto start-level picks middle of video ladder (safe default)', () => {
     const qc = new QualityController();
     const catalog = createTestCatalog(); // 3 tracks: 1080p, 720p, 360p
@@ -175,6 +236,25 @@ describe('QualityController', () => {
 
     expect(selected.video).toBeUndefined();
     expect(selected.audio).toBeUndefined();
+  });
+
+  it('never selects a locmaf track with an unsupported locmafVersion; supported locmaf is selectable like cmaf (LOCMAF §5)', () => {
+    const qc = new QualityController();
+    const catalog: CatalogState = {
+      version: 1,
+      tracks: [
+        { name: 'v-locmaf-future', packaging: 'locmaf', locmafVersion: '9.9', isLive: true, role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 4_000_000 },
+        { name: 'v-locmaf', packaging: 'locmaf', locmafVersion: '0.3', isLive: true, role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 2_000_000 },
+        { name: 'v-cmaf', packaging: 'cmaf', isLive: true, role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 1_000_000 },
+        { name: 'a-future', packaging: 'locmaf', locmafVersion: '9.9', isLive: true, role: 'audio', codec: 'mp4a.40.2' },
+        { name: 'a-loc', packaging: 'loc', isLive: true, role: 'audio', codec: 'opus' },
+      ],
+    };
+    const selected = qc.selectInitialTracks(catalog);
+    const names = qc.allAlternatives.map((t) => t.name);
+    expect(names).toEqual(['v-locmaf', 'v-cmaf']);
+    expect(selected.video?.name).not.toBe('v-locmaf-future');
+    expect(selected.audio?.name).toBe('a-loc');
   });
 
   it('handles catalog with single video quality (no altGroup)', () => {

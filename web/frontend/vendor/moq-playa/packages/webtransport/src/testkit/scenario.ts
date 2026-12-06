@@ -22,13 +22,14 @@
  *
  * @module
  */
-import { SessionState, SubscriptionState, FetchState, NamespaceState, varint } from '@moqt/transport';
-import type { MoqtObject, DraftVersion, DataStreamHeader, ControlMessage } from '@moqt/transport';
+import { SessionState, SubscriptionState, FetchState, NamespaceState, varint } from '@openmoq/transport';
+import type { MoqtObject, DraftVersion, DataStreamHeader, ControlMessage } from '@openmoq/transport';
 import { connectedPair, ns, nm, type ConnectedPair } from './pair.js';
 import { flush, type PipeFaults } from './loopback.js';
 import { makePrng } from './prng.js';
 import { fnv1a64, type TraceRecord } from './trace-hash.js';
 import type { TrackSubscription } from '../adapter.js';
+import { isRequestStreamDraft } from '@openmoq/transport';
 
 /** Stable op codes (folded into the trace hash). */
 export const Op = {
@@ -118,7 +119,7 @@ interface PublishShadow {
 interface NamespaceShadow {
   readonly reqId: bigint;
   readonly prefix: Uint8Array[];
-  state: 'pending' | 'active' | 'rejected' | 'cancelled' | 'done';
+  state: 'pending' | 'active' | 'rejected' | 'cancelled';
   nextSuffix: number;
   /** Suffix keys the peer announced (NAMESPACE) / withdrew (NAMESPACE_DONE). */
   readonly announced: Set<string>;
@@ -219,7 +220,7 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
   // post-SETUP lengths — any later byte on the control stream is a leak. (For
   // draft-14/16 the control stream legitimately carries requests, so this
   // invariant does not apply.)
-  const isUniPair = version === 18;
+  const isUniPair = isRequestStreamDraft(version);
   const setupLenA = isUniPair ? a.uniOut[0]!.writtenBytes().length : 0;
   const setupLenB = isUniPair ? b.uniOut[0]!.writtenBytes().length : 0;
 
@@ -440,15 +441,6 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
           check(n.recvAnnounced.size === n.announced.size, `namespace ${n.reqId} announced delivered ${n.recvAnnounced.size} != sent ${n.announced.size}`, log);
           check(n.recvDone.size === n.doneSuffixes.size, `namespace ${n.reqId} NAMESPACE_DONE delivered ${n.recvDone.size} != sent ${n.doneSuffixes.size}`, log);
         }
-      } else if (n.state === 'done') {
-        // §6.1: NAMESPACE_DONE terminated the subscription. All prior NAMESPACE and
-        // the terminating NAMESPACE_DONE were delivered; the client sub is gone/TERMINATED.
-        const cs = client.session.getNamespaceSubscription(n.reqId);
-        check(cs === undefined || cs.state === NamespaceState.TERMINATED, `done namespace ${n.reqId} not TERMINATED/removed (state ${cs?.state})`, log);
-        if (quiesced) {
-          check(n.recvAnnounced.size === n.announced.size, `namespace ${n.reqId} announced delivered ${n.recvAnnounced.size} != sent ${n.announced.size}`, log);
-          check(n.recvDone.size === n.doneSuffixes.size, `namespace ${n.reqId} NAMESPACE_DONE delivered ${n.recvDone.size} != sent ${n.doneSuffixes.size}`, log);
-        }
       } else if (n.state === 'rejected') {
         const cs = client.session.getNamespaceSubscription(n.reqId);
         check(cs === undefined || cs.state !== NamespaceState.ACTIVE, `rejected namespace ${n.reqId} still ACTIVE`, log);
@@ -570,7 +562,7 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
     const f: FetchShadow = { reqId, groupOrder, state: 'pending', nextObjectId: 0n, sent: new Set(), delivered: new Set() };
     // fetch() resolves with the assigned Request ID once the FETCH is SENT.
     const actualId = await client.fetch(ns(`f${reqId}`), nm(`fv${reqId}`), {
-      startGroup: 0n, startObject: 0n, endGroup: 9n, endObject: 0n, groupOrder,
+      startGroup: 0n, startObject: 0n, endGroup: FETCH_DATA_GROUP, endObject: 0n, groupOrder,
     });
     check(actualId === reqId, `fetch reqId ${actualId} != predicted ${reqId}`, log);
     fetches.set(reqId, f);
@@ -763,10 +755,7 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
   }
 
   async function opSendNamespaceDone(): Promise<void> {
-    // §6.1: NAMESPACE_DONE must name a previously-announced suffix, and it
-    // TERMINATES the subscriber's namespace subscription (it is NOT a per-suffix
-    // withdrawal at the subscription level — see namespace.test.ts / §6.1). So this
-    // op only runs once per sub and moves it to 'done'.
+    // d18 §10.17–10.18: withdraw one announced suffix; discovery stays active.
     const cands = activeNamespace().filter((n) => [...n.announced].some((k) => !n.doneSuffixes.has(k)));
     if (cands.length === 0) { rec(Op.SEND_NAMESPACE_DONE, 1, { outcome: 0 }); return; }
     const n = prng.pick(cands);
@@ -774,7 +763,6 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
     await server.sendNamespaceDone(n.reqId, [nm(key)]);
     n.doneSuffixes.add(key);
     await flush();
-    n.state = 'done'; // §6.1: the subscriber's namespace subscription terminates
     rec(Op.SEND_NAMESPACE_DONE, 1, { requestId: n.reqId, outcome: 1 });
   }
 
@@ -849,7 +837,7 @@ export async function runScenario(opts: ScenarioOptions): Promise<ScenarioResult
   }
 
   // ── main loop ───────────────────────────────────────────────────────────
-  const opCodes = version === 18 ? [...SUBSCRIBE_OPS, ...FETCH_OPS, ...PUBLISH_OPS, ...CONTINUING_OPS] : SUBSCRIBE_OPS;
+  const opCodes = isRequestStreamDraft(version) ? [...SUBSCRIBE_OPS, ...FETCH_OPS, ...PUBLISH_OPS, ...CONTINUING_OPS] : SUBSCRIBE_OPS;
   for (step = 1; step <= opts.steps; step++) {
     const op = prng.pick(opCodes);
     switch (op) {

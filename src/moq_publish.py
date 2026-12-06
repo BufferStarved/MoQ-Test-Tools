@@ -665,6 +665,7 @@ MOQ5_FORCED_PRESET_IDS = frozenset(
         "moq_gcp_relay_d18",
         "moq_gcp_east_relay_d18",
         "moq_linode_relay_d18",
+        "local_moq_relay_d18",
     }
 )
 
@@ -752,6 +753,8 @@ def moq_insecure_tls_for_endpoint(endpoint: str, requested: bool = False) -> boo
     if requested:
         return True
     host = (urlparse((endpoint or "").strip()).hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
     return host.endswith(".sslip.io") or os.environ.get("MOQ_PUBLISHER_INSECURE", "") == "1"
 
 

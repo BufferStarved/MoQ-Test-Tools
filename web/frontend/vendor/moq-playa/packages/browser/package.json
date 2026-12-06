@@ -1,7 +1,7 @@
 {
-  "name": "@moqt/browser",
-  "version": "0.5.7",
-  "description": "Browser adapters for @moqt/player: WebCodecs decoding, Canvas and WebAudio rendering, and MSE/CMAF playback, implementing the player's swappable interfaces.",
+  "name": "@openmoq/browser",
+  "version": "0.7.0",
+  "description": "Browser adapters for @openmoq/player: WebCodecs decoding, Canvas and WebAudio rendering, and MSE/CMAF playback, implementing the player's swappable interfaces.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
   "contributors": [
@@ -50,10 +50,10 @@
     "access": "public"
   },
   "dependencies": {
-    "@moqt/playback": "file:../playback",
-    "@moqt/player": "file:../player",
-    "@moqt/webtransport": "file:../webtransport",
-    "@moqt/loc": "file:../loc"
+    "@openmoq/playback": "file:../playback",
+    "@openmoq/player": "file:../player",
+    "@openmoq/webtransport": "file:../webtransport",
+    "@openmoq/loc": "file:../loc"
   },
   "scripts": {
     "build": "tsc && tsup",

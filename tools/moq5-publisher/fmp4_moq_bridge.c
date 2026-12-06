@@ -773,7 +773,7 @@ int discover_tracks(app_ctx_t *ctx)
         moq_cmaf_init_info_t info;
         moq_cmaf_init_info_init(&info);
         moq_bytes_t init = {slot->init.data, slot->init.len};
-        if (moq_cmaf_parse_init(init, &info) != MOQ_OK || info.track_id == 0 ||
+        if (moq_cmaf_parse_init_sized(init, &info, sizeof(info)) != MOQ_OK || info.track_id == 0 ||
             format_codec(slot, &info) != 0) {
             fprintf(stderr, "failed to parse supported metadata for CMAF track %zu\n", i);
             ctx->track_count = i + 1;
@@ -959,8 +959,8 @@ static int publish_fragment(moq_media_sender_t *tx, app_ctx_t *ctx,
     moq_cmaf_object_report_init(&report);
     moq_cmaf_init_info_t init_info;
     moq_cmaf_init_info_init(&init_info);
-    if (moq_cmaf_parse_init(
-            (moq_bytes_t){slot->init.data, slot->init.len}, &init_info) != MOQ_OK ||
+    if (moq_cmaf_parse_init_sized(
+            (moq_bytes_t){slot->init.data, slot->init.len}, &init_info, sizeof(init_info)) != MOQ_OK ||
         moq_cmaf_validate_object(&init_info, frag_bytes, &report) != MOQ_OK) {
         fprintf(stderr, "invalid CMAF object for %s (reason=%d)\n",
                 slot->name, (int)report.reason);

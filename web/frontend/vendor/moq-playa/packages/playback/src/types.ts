@@ -9,8 +9,23 @@
  * @module
  */
 
-import type { VideoChunkInit, AudioChunkInit } from '@moqt/loc';
+import type { VideoChunkInit, AudioChunkInit, LocHeaders } from '@openmoq/loc';
 import type { RecoveryAction } from './recovery.js';
+import type { RenderTiming } from './sync.js';
+
+/**
+ * Host-parsed coded unit in one actual wire Object, in decode order.
+ * sampleIndex is local to this batch (0..length-1), never a wire Object ID.
+ * Records are snapshotted on admission. Bytes (including config and chunk.data)
+ * are borrowed immutable, including backing sizes, until batch retirement.
+ * The pipeline bounds retained backing bytes; hosts bound other storage/native
+ * ownership separately. sourceTimestamp retains the exact signed PTS and scale.
+ */
+export interface PlaybackSample {
+    readonly sampleIndex: number;
+    readonly headers: LocHeaders;
+    readonly chunk: VideoChunkInit | AudioChunkInit;
+}
 
 // ─── Clock ──────────────────────────────────────────────────────────
 
@@ -27,6 +42,26 @@ export interface ClockSource {
     now(): number;
 }
 
+/** Mapped input timing; queries never establish a clock or rewrite raw metadata. */
+export interface AudioTimingSource {
+    /** Capture the immutable producing context before timing computation.
+     * Null refuses this armed input; omission retains ordinary scheduling. */
+    captureOutputTiming?(rawSourceUs: bigint): AudioRenderTiming | null;
+    computeAudioRenderTime(sourceTimeUs: bigint): RenderTiming | null;
+    /** Called only for a current input when the shared reference is absent. */
+    establishReference?(sourceTimeUs: bigint): void;
+}
+
+export interface VideoTimingSource {
+    /** Capture a producing input context before timing computation.
+     * Null refuses this armed input; omission preserves mapped scheduling.
+     * The context is not itself proof that a decoded frame was presented. */
+    captureVideoOutputTiming?(rawSourceUs: bigint): VideoRenderTiming | null;
+    computeVideoRenderTime(sourceTimeUs: bigint): RenderTiming | null;
+    /** Output-time recomputation never calls this input-only hook. */
+    establishReference?(sourceTimeUs: bigint): void;
+}
+
 // ─── Decoder Commands ───────────────────────────────────────────────
 
 /**
@@ -38,8 +73,7 @@ export type DecoderCommand =
     | DecodeVideoCommand
     | DecodeAudioCommand
     | FlushCommand
-    | ResetCommand
-    | SetPlaybackRateCommand;
+    | ResetCommand;
 
 /** Configure the decoder with codec extradata. @see draft-ietf-moq-loc-01 §2.3.2.1 */
 export interface ConfigureCommand {
@@ -48,11 +82,33 @@ export interface ConfigureCommand {
     readonly config: Uint8Array;
 }
 
+/** Producing input's nominal output schedule, before the renderer's playout cushion. */
+export interface VideoRenderTiming {
+    /** Null means this producing context no longer supplies a proven schedule. */
+    readonly recomputeRenderTimeUs: () => number | null;
+}
+
+/** Producing audio input context; raw encoded bytes/timestamps stay unchanged. */
+export interface AudioRenderTiming {
+    readonly epoch: object;
+    readonly sourceTimestampUs: bigint;
+    /** Decoded PCM before this raw source boundary must not be presented. */
+    readonly presentFromSourceUs: bigint;
+    /** Output-stage schedule, including the engine's intended playout cushion.
+     * Offset from this input's source point. Null retires the context.
+     * Pure query, parallel to VideoRenderTiming; never establishes a clock. */
+    readonly recomputeRenderTimeUs: (sourceOffsetUs: number) => number | null;
+}
+
 /** Decode a video chunk at the specified render time. @see draft-ietf-moq-loc-01 §2.1 */
 export interface DecodeVideoCommand {
     readonly type: 'decode_video';
     readonly chunk: VideoChunkInit;
     readonly renderTimeUs: number;
+    /** Optional application-local identity; never a wire field or payload. */
+    readonly inputToken?: object;
+    /** Immutable producing context for mapped output; raw chunk timestamps stay unchanged. */
+    readonly renderTiming?: VideoRenderTiming;
     /**
      * CaptureTimestamp in microseconds — for PTS-anchored render scheduling.
      * The renderer should use this (via RenderScheduler) instead of renderTimeUs
@@ -67,6 +123,10 @@ export interface DecodeAudioCommand {
     readonly type: 'decode_audio';
     readonly chunk: AudioChunkInit;
     readonly renderTimeUs: number;
+    /** Optional application-local identity; never a wire field or payload. */
+    readonly inputToken?: object;
+    /** Captured producing context; distinct from optional diagnostic identity. */
+    readonly renderTiming?: AudioRenderTiming;
 }
 
 /** Flush the decoder (drain pending frames). */
@@ -82,12 +142,6 @@ export interface ResetCommand {
     readonly reason: string;
 }
 
-/** Adjust audio playback rate for live catch-up. @see draft-ietf-moq-msf-00 §5.1.16 */
-export interface SetPlaybackRateCommand {
-    readonly type: 'set_playback_rate';
-    readonly rate: number;
-}
-
 // ─── Playback Events ────────────────────────────────────────────────
 
 /**
@@ -101,7 +155,6 @@ export type PlaybackEvent =
     | KeyframeValidationFailedEvent
     | TrackEndedEvent
     | RecoveryEvent
-    | CatchUpChangedEvent
     | BacklogShedEvent
     | PartialGroupAbandonedEvent;
 
@@ -169,29 +222,6 @@ export interface RecoveryEvent {
     readonly action: RecoveryAction;
 }
 
-/**
- * Catch-up state — latency measurement and rate adjustment.
- *
- * @see draft-ietf-moq-msf-00 §5.1.16 (targetLatency)
- * @see draft-ietf-moq-loc-01 §2.3.1.1 (CaptureTimestamp for latency measurement)
- */
-export interface CatchUpState {
-    /** Whether catch-up is currently active. */
-    readonly active: boolean;
-    /** Current playback rate (1.0 = normal, >1.0 = catching up). */
-    readonly currentRate: number;
-    /** Current end-to-end latency in milliseconds. */
-    readonly latencyMs: number;
-    /** Target latency in milliseconds. */
-    readonly targetMs: number;
-}
-
-/** Catch-up state changed (activated, rate adjusted, or deactivated). @see draft-ietf-moq-msf-00 §5.1.16 */
-export interface CatchUpChangedEvent {
-    readonly type: 'catch_up_changed';
-    readonly state: CatchUpState;
-}
-
 // ─── Decoder Feedback ───────────────────────────────────────────────
 
 /**
@@ -205,7 +235,12 @@ export type DecoderFeedback =
     | QueuePressureFeedback
     | DecodeErrorFeedback
     | FrameRenderedFeedback
-    | FlushCompleteFeedback;
+    | FlushCompleteFeedback
+    | {
+        readonly type: 'audio_timing_unavailable';
+        readonly mediaType: 'audio';
+        readonly reason: 'decoder unsupported' | 'output unsupported' | 'output unproven' | 'context retired';
+    };
 
 /** Decoder queue getting deep — signal to throttle draining. */
 export interface QueuePressureFeedback {
@@ -255,19 +290,10 @@ export interface PlaybackConfig {
     /** Maximum number of objects in the jitter buffer. */
     readonly maxBufferDepth: number;
 
-    // ── Catch-up (Item 8) ───────────────────────────────────────
-    /** Target end-to-end latency in milliseconds. @see draft-ietf-moq-msf-00 §5.1.16 */
-    readonly targetLatencyMs?: number;
-    /** Maximum playback rate for catch-up (e.g., 1.1 = 10% faster). Default: 1.0 (disabled). */
-    readonly maxCatchUpRate?: number;
-    /** Latency above target before catch-up activates (ms). Default: 500. */
-    readonly catchUpThresholdMs?: number;
-    /** Latency above target before catch-up deactivates (ms, hysteresis). Default: 50. */
-    readonly catchUpRecoveryMs?: number;
-
     // ── Bounded release ───────────────────────────────────────────
     /**
      * Maximum objects to release from the jitter buffer per tick (video only).
+     * Optional sample batches count each coded sample as one release unit.
      * Prevents greedy drain from flooding the decoder with backlog.
      * 0 = unlimited (greedy drain, legacy behavior). Default: 5.
      */
@@ -285,9 +311,16 @@ export interface PlaybackConfig {
 
     // ── Startup buffer ───────────────────────────────────────────
     /**
-     * QUIC handshake RTT in milliseconds. Used to classify network conditions
-     * and determine startup buffer depth. If not provided, defaults to
-     * conservative WAN parameters (8 frames / 300ms).
+     * Transport connection setup time in milliseconds (construction to ready),
+     * not a round-trip time sample. The pipeline does not read it.
      */
     readonly handshakeRttMs?: number;
 }
+
+/** Actual local pipeline rejection; no publisher age or missing-object inference. */
+export type PlaybackInputDiscardReason = 'treated as a replay' | 'stale group' | 'decoder reset' | 'skipped'
+    | 'track superseded' | 'buffer full' | 'buffer eviction' | 'backlog shed' | 'awaiting keyframe' | 'late frame' | 'decoder policy';
+export type PlaybackInputObserver = (input: object, reason: PlaybackInputDiscardReason) => void | Promise<void>;
+
+/** Instance lifetime wire-Object discard counts, once per Object, by its first discard reason. */
+export type PlaybackObjectDiscardCounts = Readonly<Record<PlaybackInputDiscardReason, number>>;

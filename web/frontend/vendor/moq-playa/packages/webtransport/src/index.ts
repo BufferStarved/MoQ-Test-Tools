@@ -1,14 +1,32 @@
 /**
- * @moqt/webtransport — MoQT connection over WebTransport.
+ * @openmoq/webtransport — MoQT connection adapter and WebTransport binding.
  * @module
  */
 
 export { MoqtConnection } from './adapter.js';
-export type { TrackSubscription, TrackSubscribeOptions, IncomingPublish } from './adapter.js';
+export type { ObjectReceipt, ObjectReceiptObservation, ObjectReceiptDiscard } from './object-receipts.js';
+export { OBSERVED_PROPERTIES_LIMIT } from './object-reception.js';
+export type {
+  ObjectReception,
+  ObjectReceptionEvent,
+  ObjectReceptionHeader,
+  ObjectReceptionProgress,
+  ObjectReceptionEnd,
+  ObjectReceptionDatagram,
+  ObjectReceptionOrigin,
+  ObjectReceptionInterruption,
+  ObjectReceptionPropertiesOmission,
+  ObjectReceptionOptions,
+} from './object-reception.js';
+export type { TrackSubscription, TrackSubscribeOptions, IncomingPublish, ConnectOptions, MalformedPublicationTerminationResult, MalformedSourceCancellationResult } from './adapter.js';
+export { catToken, AuthorizationError } from './authorization.js';
+export type { AuthorizationToken, AuthorizationContext, AuthorizationOperation, AuthorizationProvider, ConnectionAuthorization } from './authorization.js';
+export type { DataStreamTerminal, GoawayNotice } from './adapter.js';
 export type {
   WebTransportLike,
   WebTransportBidirectionalStream,
   WebTransportCloseInfo,
+  MoqtSetupRouting,
 } from './types.js';
 export { MoqtConnectionError } from './adapter-error.js';
 export type { MoqtConnectionErrorSource, MoqtConnectionErrorOptions } from './adapter-error.js';
@@ -27,3 +45,7 @@ export type { BidiControlTopology } from './topology/bidi-control.js';
 export { createUniPairTopology, UniPairTopology } from './topology/uni-pair.js';
 /** @experimental */
 export type { RequestStream } from './topology/uni-pair.js';
+
+export type { FetchReceiver, FetchReceiveContext } from './fetch-receiver.js';
+
+export { RequestUpdateFailure, RequestUpdateError } from './request-update-confirmation.js';

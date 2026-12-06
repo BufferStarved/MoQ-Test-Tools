@@ -146,7 +146,7 @@ export function ComparisonCharts({ legs, minLegs = 2 }: ComparisonChartsProps) {
                 "Send rate is outbound publish throughput.",
                 "Client memory is ffmpeg / publisher RSS on this machine.",
                 "Client network jitter is RTT variation on the publisher side of the path.",
-                "Encode lag, encode speed, and FPS stability come from ffmpeg progress while publishing.",
+                "Encode lag, encode speed, and frame-rate variation come from ffmpeg progress while publishing.",
                 "Picture-quality scores appear when Score picture quality is on.",
               ]}
             />
@@ -211,7 +211,7 @@ export function ComparisonCharts({ legs, minLegs = 2 }: ComparisonChartsProps) {
               caption="How far the encoder is behind capture/realtime. A flat near-zero means the encoder kept up — not a missing series."
             />
             <CompareChart
-              title="FPS stability"
+                title="Frame-rate variation"
               metricKey="fps_stability"
               data={points}
               series={comparisonSeries(activeLegs, "fps_stability", "cv")}
@@ -533,7 +533,7 @@ export function ComparisonCharts({ legs, minLegs = 2 }: ComparisonChartsProps) {
               comparisonHasMetricPresent(points, "playback_buffer_sec", activeLegs.length) ||
               hasWebrtcLeg) && (
               <CompareChart
-                title="Buffer size"
+                title="Buffer ahead"
                 metricKey="playback_buffer_sec"
                 data={points}
                 series={comparisonSeries(activeLegs, "playback_buffer_sec", "s")}

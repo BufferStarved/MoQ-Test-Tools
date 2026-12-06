@@ -1,8 +1,10 @@
+import type { PublicationOwner } from '../../shared/publication-state.js';
 import { describe, expect, it, vi } from 'vitest';
-import { parseCatalogAuto, parseMsf01Delta, applyMsf01Delta } from '@moqt/msf';
-import type { MoqtConnection } from '@moqt/webtransport';
+import { parseCatalogAuto, parseMsf01Delta, applyMsf01Delta } from '@openmoq/msf';
+import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture } from './fixture.js';
 import { buildFixtureCatalog, buildFixtureDelta, publishFixture } from './publisher.js';
+import { videoInit, audioInit, buildInit, buildChunk, SYNC_FLAGS } from '../../../packages/locmaf/test-support/cmaf.js';
 
 const fixture = (tracks: LoadedFixture['tracks']): LoadedFixture => ({
   manifest: {
@@ -12,6 +14,114 @@ const fixture = (tracks: LoadedFixture['tracks']): LoadedFixture => ({
     tracks: tracks.map((t) => t.meta),
   },
   tracks,
+});
+
+it.each([
+  ['msf-00', 'cmaf'], ['cmsf-01', 'cmaf'], ['cmsf-01', 'locmaf'],
+] as const)('preserves per-track programs in the %s %s catalog, including group zero', (format, packaging) => {
+  const source = videoFixture().tracks[0]!;
+  const f = fixture([0, 2, undefined].map((renderGroup, i) => ({ ...source,
+    meta: { ...source.meta, name: `video-${i}`, ...(renderGroup === undefined ? {} : { renderGroup }) },
+  })));
+  const catalog = parseCatalogAuto(buildFixtureCatalog(f, format, packaging));
+  expect(catalog.tracks.map(track => [track.name, track.renderGroup])).toEqual([
+    ['video-0', 0], ['video-1', 2], ['video-2', 1],
+  ]);
+});
+
+function connection() {
+  const sent: { stream: number; alias: bigint; group: bigint; object: bigint; time: number }[] = [];
+  const streams = new Map<number, { alias: bigint; group: bigint; subgroup: bigint }>();
+  const opens: { stream: number; subgroup: bigint; firstObject: boolean; endOfGroup: boolean }[] = [];
+  const closed: number[] = [];
+  const publications = new Map<bigint, PublicationOwner>();
+  let request = 0n;
+  const conn = {
+    setLargestLocationProvider() {},
+    session: { draftVersion: 18, getOutgoingPublish: (id: bigint) => publications.get(id), getIncomingSubscription: () => undefined },
+    onMessage: undefined as ((m: { type: string; requestId: bigint }) => void) | undefined,
+    async publish(trackNamespace: Uint8Array[], trackName: Uint8Array, trackAlias: bigint) { const id = request++; publications.set(id, { isTerminated: false, trackNamespace, trackName, trackAlias }); setTimeout(() => conn.onMessage?.({ type: 'REQUEST_OK', requestId: id }), 0); return id; },
+    async openSubgroup(alias: bigint, group: bigint, subgroup: bigint, options: { firstObject?: boolean; endOfGroup?: boolean }) {
+      const stream = streams.size + 1; streams.set(stream, { alias, group, subgroup });
+      opens.push({ stream, subgroup, firstObject: !!options.firstObject, endOfGroup: !!options.endOfGroup });
+      return stream;
+    },
+    async sendObject(stream: number, object: bigint) {
+      const identity = streams.get(stream)!;
+      sent.push({ stream, alias: identity.alias, group: identity.group, object, time: performance.now() });
+    },
+    async closeSubgroup(stream: number) { closed.push(stream); },
+  };
+  return { conn: conn as unknown as MoqtConnection, sent, opens, closed };
+}
+
+const timedFixture = (): LoadedFixture => fixture([
+  {
+    meta: { name: 'video', packaging: 'cmaf', role: 'video', codec: 'avc1.42c01e', init: 'init.mp4', chunks: [] },
+    initData: videoInit(),
+    chunks: [0, 90000].map((bmdt) => buildChunk({ bmdt, samples: [{ duration: 90000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8) })),
+  },
+  {
+    meta: { name: 'audio', packaging: 'cmaf', role: 'audio', codec: 'mp4a.40.2', init: 'init.mp4', chunks: [] },
+    initData: audioInit(),
+    chunks: [0, 24000, 48000, 72000].map((bmdt) => buildChunk({ trackId: 2, bmdt, samples: [{ duration: 24000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8) })),
+  },
+]);
+
+describe('CMSF-01 media stream mapping and pacing', () => {
+  it('sends each object on its own stream and closes every stream', async () => {
+    const f = fixture([{ ...videoFixture().tracks[0]!, chunks: [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])] }]);
+    const recorded = connection();
+    await publishFixture(recorded.conn, f, { catalogFormat: 'cmsf-01', loops: 2 });
+    expect(new Set(recorded.sent.map((s) => s.stream)).size).toBe(recorded.sent.length);
+    expect(recorded.closed).toEqual(recorded.opens.map((s) => s.stream));
+    const media = recorded.opens.slice(1);
+    expect(media.map((s) => s.subgroup)).toEqual([0n, 1n, 2n, 0n, 1n, 2n]);
+    expect(media.every((s) => s.firstObject)).toBe(true);
+    expect(media.map((s) => s.endOfGroup)).toEqual([false, false, true, false, false, true]);
+  });
+
+  it('also maps legacy-catalog objects to separate streams as MSF-00 section 6 requires', async () => {
+    const f = fixture([{ ...videoFixture().tracks[0]!, chunks: [new Uint8Array([1]), new Uint8Array([2])] }]);
+    const recorded = connection(); await publishFixture(recorded.conn, f);
+    expect(recorded.opens).toHaveLength(3);
+    expect(recorded.sent.slice(1).map((s) => s.stream)).toEqual([2, 3]);
+  });
+
+  it('paces unequal track durations from timestamps including the loop seam', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const recorded = connection();
+      const publishing = publishFixture(recorded.conn, timedFixture(), { loops: 2, catalogFormat: 'cmsf-01', paceByMediaTime: true } as Parameters<typeof publishFixture>[2]);
+      await vi.runAllTimersAsync(); await publishing;
+      const video = recorded.sent.filter((s) => s.alias === 11n).map((s) => s.time);
+      const audio = recorded.sent.filter((s) => s.alias === 12n).map((s) => s.time);
+      expect(video.map((t) => t - video[0]!)).toEqual([0, 1000, 2000, 3000]);
+      expect(audio.map((t) => t - audio[0]!)).toEqual([0, 500, 1000, 1500, 2000, 2500, 3000, 3500]);
+      expect(performance.now() - video[0]!).toBe(4000);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('fails before publishing when timestamp pacing has no valid CMAF timing', async () => {
+    const recorded = connection();
+    await expect(publishFixture(recorded.conn, videoFixture(), { paceByMediaTime: true } as Parameters<typeof publishFixture>[2]))
+      .rejects.toThrow(/timing/);
+    expect(recorded.sent).toHaveLength(0);
+  });
+
+  it('rejects a trex-only middle fragment before publishing the catalog', async () => {
+    const initData = buildInit({ trackId: 1, timescale: 90000, handler: 'vide', trex: { duration: 45000 } });
+    const chunks = [0, 45000, 90000].map((bmdt, i) => buildChunk({ bmdt,
+      samples: [{ duration: 45000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8),
+      ...(i === 1 ? { trun: { size: true, flags: true } } : {}),
+    }));
+    const f = fixture([{ ...timedFixture().tracks[0]!, initData, chunks }]);
+    const recorded = connection();
+    await expect(publishFixture(recorded.conn, f, { loops: 2, paceByMediaTime: true }))
+      .rejects.toThrow(/timing/);
+    expect(recorded.sent).toHaveLength(0);
+    expect(recorded.opens).toHaveLength(0);
+  });
 });
 
 const videoFixture = (): LoadedFixture => fixture([
@@ -50,6 +160,14 @@ const audioOnlyFixture = (): LoadedFixture => fixture([
 ]);
 
 describe('node-publisher CMSF-01 catalog helpers', () => {
+  it('preserves switching-set and audio-language metadata in both catalog formats', () => {
+    const f = fixture(videoFixture().tracks.map((t) => ({ ...t,
+      meta: { ...t.meta, altGroup: 7, lang: 'en', label: 'Test signal' } })));
+    for (const format of ['msf-00', 'cmsf-01'] as const) {
+      expect(parseCatalogAuto(buildFixtureCatalog(f, format)).tracks[0])
+        .toMatchObject({ altGroup: 7, lang: 'en', label: 'Test signal' });
+    }
+  });
   it('emits string version, root initDataList, and per-track initRef without inline initData', () => {
     const bytes = buildFixtureCatalog(videoFixture(), 'cmsf-01');
     const raw = JSON.parse(new TextDecoder().decode(bytes));

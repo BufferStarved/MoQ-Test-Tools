@@ -19,6 +19,7 @@ export PYTHONPATH="$ROOT/src:$ROOT/web/api${PYTHONPATH:+:$PYTHONPATH}"
   tests.test_east_ffmpeg_regressions \
   tests.test_browser_moq_api_gates \
   tests.test_local_publisher_api_gates \
+  tests.test_local_stack \
   tests.test_mediamtx_loopback_and_whip_audio \
   tests.test_mediamtx_stats \
   tests.test_job_manager_preview_gate \

@@ -4,7 +4,7 @@
  * Bridges the opaque `extensions: Uint8Array` from MOQ Object Header Extensions
  * and structured {@link LocHeaders}. This module is the compatibility layer over
  * the two-layer split:
- *   - Layer A ({@link @moqt/transport}) — the profile-aware property WIRE codec
+ *   - Layer A ({@link @openmoq/transport}) — the profile-aware property WIRE codec
  *     (bytes ⇄ ordered `PropertyMap`), shared across draft-14/16/18.
  *   - Layer B ({@link ./property-map.js}) — LOC semantic resolution (PropertyMap
  *     ⇄ `LocHeaders`).
@@ -16,15 +16,19 @@
  * profile — `deltaEncoded` alone cannot express it).
  *
  * @see draft-ietf-moq-loc-01 §2.3
+ * @see draft-ietf-moq-loc-04 §2.3
  * @see draft-ietf-moq-transport-16 §2.5 (Extension Headers)
  * @module
  */
 
-import { decodePropertyBlock, encodePropertyBlock, type PropertyWireProfile } from '@moqt/transport';
+import { decodePropertyBlock, encodePropertyBlock, type PropertyWireProfile } from '@openmoq/transport';
 import type {
     LocHeaders,
+    LocTrackContext,
+    LocVersion,
     VideoChunkInit,
     AudioChunkInit,
+    SourceTimestamp,
 } from './types.js';
 import { resolveLocHeaders, locHeadersToPropertyMap } from './property-map.js';
 
@@ -59,6 +63,25 @@ export interface LocHeaderOptions {
      * @see draft-ietf-moq-transport-18 §1.4.1 (vi64), §1.4.3 (property block)
      */
     readonly wireProfile?: PropertyWireProfile;
+
+    /**
+     * LOC draft to emit. Encode only; parse auto-detects. Default 1.
+     * Version 1 cannot carry Timescale, Audio Config, or TL0PICIDX and
+     * throws {@link LocEncodeError} for them. Only version 5 carries a
+     * Codec String.
+     *
+     * @see draft-ietf-moq-loc-04 §6.1
+     * @see draft-ietf-moq-loc-05 §6.1
+     */
+    readonly locVersion?: LocVersion;
+
+    /**
+     * Track-scoped defaults (Timescale, Video Config, Audio Config, Codec String). Parse
+     * only. Object-level values always win.
+     *
+     * @see draft-ietf-moq-loc-04 §6.1 (Scope column)
+     */
+    readonly track?: LocTrackContext;
 }
 
 /** Map LOC options to a transport wire profile, preserving legacy defaults. */
@@ -73,6 +96,8 @@ export function locWireProfileForDraft(draft: number): PropertyWireProfile {
         case 14:
             return 'd14-absolute-varint';
         case 18:
+        case 22:
+        case 23:
             return 'd18-delta-vi64';
         default:
             return 'd16-delta-varint';
@@ -90,20 +115,23 @@ export function locWireProfileForDraft(draft: number): PropertyWireProfile {
  * `{ deltaEncoded: false }` for draft-14 absolute type IDs, or
  * `{ wireProfile: 'd18-delta-vi64' }` for draft-18.
  *
+ * Accepts LOC-01, LOC-04 and LOC-05 property sets; see `LocHeaders.version`.
+ *
  * @param extensions Raw extension bytes from `MoqtObjectData.extensions`
  * @param options Parsing options (defaults to draft-16 delta)
  * @returns Parsed LOC headers
  * @see draft-ietf-moq-loc-01 §2.3
+ * @see draft-ietf-moq-loc-04 §2.3
  */
 export function parseLocHeaders(
     extensions: Uint8Array | undefined,
     options?: LocHeaderOptions,
 ): LocHeaders {
     if (!extensions || extensions.length === 0) {
-        return {};
+        return options?.track ? resolveLocHeaders([], options.track) : {};
     }
     const { entries } = decodePropertyBlock(extensions, 0, { profile: resolveWireProfile(options) });
-    return resolveLocHeaders(entries);
+    return resolveLocHeaders(entries, options?.track);
 }
 
 /**
@@ -113,18 +141,47 @@ export function parseLocHeaders(
  * stable ascending-ID order, minimal integer encodings. Returns undefined if no
  * headers are present.
  *
+ * Preserves LOC-01 output by default. Pass `locVersion: 4` for LOC-04 or
+ * `locVersion: 5` for LOC-05.
+ *
  * @param headers Structured LOC headers
  * @param options Encoding options (defaults to draft-16 delta)
  * @returns Encoded extension bytes, or undefined if empty
  * @see draft-ietf-moq-loc-01 §2.3
+ * @see draft-ietf-moq-loc-04 §2.3
  */
 export function encodeLocHeaders(
     headers: LocHeaders,
     options?: LocHeaderOptions,
 ): Uint8Array | undefined {
-    const entries = locHeadersToPropertyMap(headers);
+    const entries = locHeadersToPropertyMap(headers, options?.locVersion ?? 1);
     if (entries.length === 0) return undefined;
     return encodePropertyBlock(entries, resolveWireProfile(options));
+}
+
+function sourceTimestamp(headers: LocHeaders): SourceTimestamp | undefined {
+    const micros = headers.captureTimestamp;
+    if (micros === undefined) return undefined;
+    const scale = headers.timescale;
+    if (scale !== undefined && (scale <= 0n || headers.timestampIsWallClock === true)) return undefined;
+
+    if (headers.timestamp !== undefined) {
+        if (scale === undefined && headers.timestampIsWallClock === false) return undefined;
+        const ticksPerSecond = scale ?? 1_000_000n;
+        // LOC truncates to microseconds; the LOCMAF frame interface rounds.
+        const scaled = headers.timestamp * 1_000_000n;
+        const truncated = scaled / ticksPerSecond;
+        const rounded = (scaled + (scaled >= 0n ? ticksPerSecond / 2n : -(ticksPerSecond / 2n))) / ticksPerSecond;
+        if (micros !== truncated && micros !== rounded) return undefined;
+        return Object.freeze({ ticks: headers.timestamp, ticksPerSecond, domain: scale === undefined ? 'unix' : 'media' });
+    }
+
+    return Object.freeze({
+        ticks: micros,
+        ticksPerSecond: 1_000_000n,
+        domain: headers.timestampIsWallClock === true ? 'unix'
+            : headers.timestampIsWallClock === false || scale !== undefined ? 'media' : 'unknown',
+    });
 }
 
 /**
@@ -132,6 +189,7 @@ export function encodeLocHeaders(
  *
  * - `type`: "key" if VideoFrameMarking.independent is true, "delta" otherwise
  * - `timestamp`: from CaptureTimestamp (microseconds), or 0 if absent
+ * - `sourceTimestamp`: exact supplied time and domain, when available
  * - `data`: the LOC payload (zero-copy reference)
  *
  * @param payload LOC payload (= MoqtObjectData.payload)
@@ -147,10 +205,13 @@ export function toVideoChunkInit(
     const timestamp = headers.captureTimestamp !== undefined
         ? Number(headers.captureTimestamp)
         : 0;
+    const source = sourceTimestamp(headers);
 
     return {
         type: isKey ? 'key' : 'delta',
         timestamp,
+        ...(source !== undefined ? { sourceTimestamp: source } : {}),
+        ...(headers.duration !== undefined ? { duration: headers.duration } : {}),
         data: payload,
     };
 }
@@ -173,10 +234,13 @@ export function toAudioChunkInit(
     const timestamp = headers.captureTimestamp !== undefined
         ? Number(headers.captureTimestamp)
         : 0;
+    const source = sourceTimestamp(headers);
 
     return {
         type: 'key',
         timestamp,
+        ...(source !== undefined ? { sourceTimestamp: source } : {}),
+        ...(headers.duration !== undefined ? { duration: headers.duration } : {}),
         data: payload,
     };
 }

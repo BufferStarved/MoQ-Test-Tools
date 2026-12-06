@@ -201,6 +201,11 @@ class PlaybackSampleRequest(BaseModel):
     #: direction from playback_buffer_sec, so it is kept separate and never
     #: summed into the latency chain.
     playback_behind_live_sec: float = 0.0
+    #: Playa captureTimestampAgeMs. None when the player has no sample.
+    #: Not glass delay.
+    playback_capture_age_ms: Optional[float] = None
+    #: Playa encodeToPresentationMs. None without a qualified encode anchor.
+    playback_encode_to_glass_ms: Optional[float] = None
     playback_rebuffer_sec: float = 0.0
     playback_error_count: int = 0
     e2e_latency_ms: float = 0.0

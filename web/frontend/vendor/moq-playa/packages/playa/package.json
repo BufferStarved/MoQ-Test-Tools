@@ -1,6 +1,6 @@
 {
-  "name": "@playa/player",
-  "version": "0.5.7",
+  "name": "@openmoq/playa",
+  "version": "0.7.0",
   "description": "Batteries-included Media over QUIC (MoQ) media player for the browser.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
@@ -49,10 +49,10 @@
     "access": "public"
   },
   "dependencies": {
-    "@moqt/player": "file:../player",
-    "@moqt/msf": "file:../msf",
-    "@moqt/browser": "file:../browser",
-    "@moqt/webtransport": "file:../webtransport"
+    "@openmoq/player": "file:../player",
+    "@openmoq/msf": "file:../msf",
+    "@openmoq/browser": "file:../browser",
+    "@openmoq/webtransport": "file:../webtransport"
   },
   "scripts": {
     "build": "tsc && tsup",

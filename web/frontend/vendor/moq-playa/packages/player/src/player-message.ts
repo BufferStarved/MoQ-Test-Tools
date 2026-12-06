@@ -12,9 +12,9 @@
  * @module
  */
 
-import type { ControlMessage, Parameters } from '@moqt/transport';
-import { varint, readLocation, MessageParam } from '@moqt/transport';
-import type { CatalogState, CatalogTrack } from '@moqt/msf';
+import type { ControlMessage, Parameters } from '@openmoq/transport';
+import { varint, readLocation, MessageParam } from '@openmoq/transport';
+import type { CatalogState, CatalogTrack } from '@openmoq/msf';
 import type { LoggerLike } from './logger.js';
 import type { TrackPackaging } from './subscription-manager.js';
 
@@ -23,7 +23,9 @@ import type { TrackPackaging } from './subscription-manager.js';
 /** Active subscription info stored per requestId. */
 export interface ActiveSubscription {
   trackName: string;
-  trackAlias: bigint;
+  namespace?: readonly string[];
+  /** Unknown until SUBSCRIBE_OK; a Request ID is never an alias. */
+  trackAlias: bigint | null;
 }
 
 /** Pending media subscription info stored per requestId. */
@@ -47,7 +49,8 @@ export interface MessageAdapter {
 /** Minimal subscription manager interface. */
 export interface MessageSubscriptionManager {
   unregisterTrack(trackAlias: bigint): void;
-  registerTrack(trackAlias: bigint, trackName: string, mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline', packaging?: TrackPackaging): void;
+  registerTrack(trackAlias: bigint, trackName: string, mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline', packaging?: TrackPackaging,
+    identity?: { readonly sourceConnection: unknown; readonly namespace: readonly string[] }): void;
   /** Check if a track alias is already registered. */
   getMediaType(trackAlias: bigint): 'video' | 'audio' | 'mediatimeline' | 'eventtimeline' | undefined;
 }
@@ -59,7 +62,7 @@ export interface MessageSubscriptionManager {
  * decodes location-kind parameters into a typed {group, object}. Absent or
  * malformed = null (track empty at subscribe time).
  */
-function extractLargestLocation(parameters: Parameters | undefined): { group: bigint; object: bigint } | null {
+export function extractLargestLocation(parameters: Parameters | undefined): { group: bigint; object: bigint } | null {
   const raw = parameters?.get(MessageParam.LARGEST_OBJECT)?.[0];
   if (raw instanceof Uint8Array) {
     try {
@@ -76,6 +79,8 @@ function extractLargestLocation(parameters: Parameters | undefined): { group: bi
 }
 
 export interface ControlMessageContext {
+  sourceConnection?: unknown;
+  namespace?: readonly string[];
   /** Catalog bootstrap: SUBSCRIBE_OK largest for the catalog subscription
    *  (null = SUBSCRIBE_OK carried no LARGEST_OBJECT → track empty). */
   onCatalogSubscribeOk?: (largest: { group: bigint; object: bigint } | null) => void;
@@ -92,9 +97,12 @@ export interface ControlMessageContext {
   onCatalogBootstrapFetchError?: (requestId: bigint, errorCode: bigint) => void;
   /** Catalog bootstrap: PUBLISH_DONE on the catalog subscription (raw status). */
   onCatalogPublishDone?: (statusCode: bigint) => void;
+  /** The catalog SUBSCRIBE itself was refused (REQUEST_ERROR on `catalogRequestId`). */
+  onCatalogSubscribeError?: (errorCode: bigint, errorReason: string, retryInterval: bigint) => void;
   adapter: MessageAdapter | null;
   activeSubscriptions: Map<bigint, ActiveSubscription>;
   pendingMediaSubs: Map<bigint, PendingMediaSub>;
+  removeSubscription: (requestId: bigint) => ActiveSubscription | undefined;
   pendingTrackStatuses: Map<bigint, PendingTrackStatus>;
   catalogRequestId: bigint | null;
   catalogTrackAlias: bigint | null;
@@ -103,15 +111,16 @@ export interface ControlMessageContext {
   emitEvent: (event: Record<string, unknown>) => void;
   setCatalogTrackAlias: (alias: bigint) => void;
   clearCatalogState: () => void;
-  onGoaway: (newSessionUri: string | undefined) => void;
   /** Called when SUBSCRIBE_OK resolves an alias — replay buffered objects. */
   onAliasResolved?: (alias: bigint) => void;
   /** Called when SUBSCRIBE_OK matches a pending media subscription. @see §9.10 */
-  onMediaSubscribeOk?: (requestId: bigint, trackName: string, mediaType: 'video' | 'audio') => void;
+  onMediaSubscribeOk?: (requestId: bigint, trackName: string, mediaType: 'video' | 'audio', largest: { group: bigint; object: bigint } | null) => void;
   /** Called when REQUEST_ERROR matches a pending media subscription. @see §9.8 */
-  onMediaSubscribeError?: (requestId: bigint, trackName: string, mediaType: 'video' | 'audio', reason: string, errorCode: bigint) => void;
+  onMediaSubscribeError?: (requestId: bigint, trackName: string, mediaType: 'video' | 'audio', reason: string, errorCode: bigint, retryInterval: bigint) => void;
   /** Called when PUBLISH_DONE arrives — player can re-subscribe if needed. */
-  onPublishDone?: (requestId: bigint, trackName: string, trackAlias: bigint, statusCode: bigint, errorReason: string) => void;
+  onPublishDone?: (requestId: bigint, trackName: string, trackAlias: bigint | null, statusCode: bigint, errorReason: string) => void;
+  /** Consume a media terminal while its accepted data is still draining. No default retirement/event when true. */
+  onMediaTerminalDrain?: (requestId: bigint, sub: ActiveSubscription, statusCode: bigint, reason: string) => boolean;
   /**
    * Called when REQUEST_ERROR matches a pending fetchCatalog. The
    * player layer dispatches the error to the right pending promise.
@@ -127,13 +136,25 @@ export interface ControlMessageContext {
    */
   onMediaFetchError?: (requestId: bigint, errorReason: string, errorCode: bigint) => void;
   /**
-   * Called when SUBSCRIBE_OK assigns a track alias different from the
-   * request ID (§9.10). Fetch bookkeeping registered under the optimistic
-   * alias (activeFetches, fetchStreamAliases) must follow the remap or a
-   * warm-start fetch's objects are orphaned on relays that do not echo
-   * the request ID as the alias.
+   * Called after SUBSCRIBE_OK binds the alias. Joining FETCH data waiting
+   * for this subscription can now be delivered, even when alias == requestId.
    */
-  onMediaAliasRemapped?: (requestId: bigint, oldAlias: bigint, newAlias: bigint) => void;
+  onMediaAliasBound?: (requestId: bigint, alias: bigint) => void;
+}
+
+/** Retire only routing owned by this request, never by its numeric ID. */
+export function removeSubscription(
+  requestId: bigint,
+  ctx: Pick<ControlMessageContext, 'activeSubscriptions' | 'pendingMediaSubs' | 'subscriptionManager'>,
+): ActiveSubscription | undefined {
+  const sub = ctx.activeSubscriptions.get(requestId);
+  ctx.activeSubscriptions.delete(requestId);
+  ctx.pendingMediaSubs.delete(requestId);
+  if (sub?.trackAlias != null
+      && ![...ctx.activeSubscriptions.values()].some((other) => other.trackAlias === sub.trackAlias)) {
+    ctx.subscriptionManager?.unregisterTrack(sub.trackAlias);
+  }
+  return sub;
 }
 
 /** Known tracks config (subset of MoqtPlayerConfig.knownTracks). */
@@ -173,23 +194,12 @@ export function handleControlMessage(
     ctx.log.debug('[CTRL] %s reqId=%s%s%s', msg.type, reqStr, trackStr, extra);
   }
   switch (msg.type) {
-    case 'GOAWAY':
-      ctx.log.info('GOAWAY received, uri=%s', msg.newSessionUri ?? '(none)');
-      // §9.4 SHOULD: "A subscriber SHOULD individually UNSUBSCRIBE for
-      // each existing subscription"
-      for (const [requestId] of ctx.activeSubscriptions) {
-        ctx.adapter?.unsubscribe(varint(requestId));
-      }
-      ctx.activeSubscriptions.clear();
-
-      ctx.emitEvent({
-        type: 'session_goaway',
-        newSessionUri: msg.newSessionUri,
-      });
-
-      // §3.5, §8.4.1: Delegate migration to player
-      ctx.onGoaway(msg.newSessionUri);
-      break;
+    // GOAWAY is deliberately absent here. This dispatch cannot tell a
+    // control-stream GOAWAY (whole session) from one on a single request stream
+    // (that request only — draft-18 §10.4, draft-22 §6.6.1). The connection
+    // still delivers an accepted GOAWAY on its raw message channel, but the
+    // scope it needs arrives separately as a GoawayNotice, which the player
+    // acts on instead.
 
     case 'SUBSCRIBE_OK': {
       // §9.10: SUBSCRIBE_OK assigns the server's Track Alias for this subscription.
@@ -217,55 +227,25 @@ export function handleControlMessage(
           ctx.onCatalogSubscribeOk(extractLargestLocation(msg.parameters as Parameters | undefined));
         }
         ctx.setCatalogTrackAlias(alias);
-
-        // Evict optimistic media registration if it collides with the catalog alias.
-        // knownTracks registers media tracks with requestId as alias BEFORE
-        // SUBSCRIBE_OK arrives. If the server assigns the catalog a trackAlias
-        // that matches a media track's requestId, catalog objects would be
-        // misrouted to the media pipeline (subscriptionManager is checked first
-        // in the object routing path). Evicting here ensures catalog objects
-        // reach the catalog handler. The media track's own SUBSCRIBE_OK will
-        // re-register with the server's actual alias.
-        if (ctx.subscriptionManager?.getMediaType(alias) !== undefined) {
-          ctx.log.debug('Catalog alias=%s collides with optimistic media registration — evicting', alias);
-          ctx.subscriptionManager.unregisterTrack(alias);
-        }
       }
 
-      // Media subscriptions: update SubscriptionManager if the server
-      // assigned a different track alias than the requestId
+      // The session has validated alias uniqueness. Only its confirmed
+      // binding may enter the data routing table (draft-18 section 11.1).
       const pending = ctx.pendingMediaSubs.get(okReqId);
-      if (pending) {
+      const active = ctx.activeSubscriptions.get(okReqId);
+      if (pending && active) {
         ctx.pendingMediaSubs.delete(okReqId);
+        active.trackAlias = alias;
+        if (ctx.sourceConnection !== undefined && (active.namespace ?? ctx.namespace) !== undefined) {
+          ctx.subscriptionManager?.registerTrack(alias, pending.trackName, pending.mediaType, pending.packaging,
+            { sourceConnection: ctx.sourceConnection, namespace: (active.namespace ?? ctx.namespace)! });
+        } else ctx.subscriptionManager?.registerTrack(alias, pending.trackName, pending.mediaType, pending.packaging);
         if (pending.mediaType === 'video' || pending.mediaType === 'audio') {
-          ctx.onMediaSubscribeOk?.(okReqId, pending.trackName, pending.mediaType);
+          ctx.onMediaSubscribeOk?.(okReqId, pending.trackName, pending.mediaType, extractLargestLocation(msg.parameters as Parameters | undefined));
         }
-        if (alias !== okReqId) {
-          // Server assigned a different alias — check for collision before re-register.
-          const existing = ctx.subscriptionManager?.getMediaType(alias);
-          if (existing !== undefined) {
-            ctx.log.warn('SUBSCRIBE_OK alias collision: alias=%s already registered (type=%s), keeping original for track=%s',
-              alias, existing, pending.trackName);
-          } else {
-            ctx.log.debug('SUBSCRIBE_OK alias remap: reqId=%s → alias=%s track=%s',
-              okReqId, alias, pending.trackName);
-            ctx.subscriptionManager?.unregisterTrack(okReqId);
-            ctx.subscriptionManager?.registerTrack(alias, pending.trackName, pending.mediaType, pending.packaging);
-            // Update stored alias for PUBLISH_DONE cleanup
-            const active = ctx.activeSubscriptions.get(okReqId);
-            if (active) active.trackAlias = alias;
-            // Follow the remap in fetch bookkeeping (warm-start joining
-            // fetches registered under the optimistic alias).
-            ctx.onMediaAliasRemapped?.(okReqId, okReqId, alias);
-          }
-        }
+        ctx.onMediaAliasBound?.(okReqId, alias);
         // Replay objects that arrived before this alias was resolved
         ctx.onAliasResolved?.(alias);
-        // Also replay from the original requestId alias (objects may have
-        // arrived on the optimistic alias before the remap)
-        if (alias !== okReqId) {
-          ctx.onAliasResolved?.(okReqId);
-        }
       }
       break;
     }
@@ -306,8 +286,8 @@ export function handleControlMessage(
       ctx.log.debug('PUBLISH_DONE reqId=%s sub=%s', doneReqId, sub ? sub.trackName : '(none)');
       if (sub) {
         ctx.log.info('PUBLISH_DONE "%s": %s', sub.trackName, msg.errorReason ?? '(no reason)');
-        ctx.activeSubscriptions.delete(doneReqId);
-        ctx.subscriptionManager?.unregisterTrack(sub.trackAlias);
+        if (ctx.onMediaTerminalDrain?.(doneReqId, sub, BigInt(msg.statusCode), msg.errorReason ?? '')) break;
+        ctx.removeSubscription(doneReqId);
 
         // Let the player re-subscribe if this is a track we still want
         if (ctx.onPublishDone) {
@@ -353,6 +333,7 @@ export function handleControlMessage(
         ctx.log.warn('Catalog subscription rejected: %s (code=0x%s)',
           msg.errorReason, BigInt(msg.errorCode).toString(16));
         ctx.clearCatalogState();
+        ctx.onCatalogSubscribeError?.(BigInt(msg.errorCode), msg.errorReason ?? '', msg.retryInterval);
       }
 
       // §9.8: REQUEST_ERROR for a TRACK_STATUS query — reject the promise.
@@ -364,19 +345,14 @@ export function handleControlMessage(
         ));
       }
 
-      // §9.8: REQUEST_ERROR for a media subscription — clean up optimistic
-      // state and notify player. The subscribe path optimistically registers
-      // activeSubscriptions and SubscriptionManager aliases before SUBSCRIBE_OK;
-      // a refusal must undo both.
+      // A refused pending subscription has no alias to unregister.
       const pendingMedia = ctx.pendingMediaSubs.get(errReqId);
-      if (pendingMedia && (pendingMedia.mediaType === 'video' || pendingMedia.mediaType === 'audio')) {
-        ctx.pendingMediaSubs.delete(errReqId);
-        const active = ctx.activeSubscriptions.get(errReqId);
-        const alias = active?.trackAlias ?? errReqId;
-        ctx.activeSubscriptions.delete(errReqId);
-        ctx.subscriptionManager?.unregisterTrack(alias);
-        ctx.onMediaSubscribeError?.(errReqId, pendingMedia.trackName, pendingMedia.mediaType,
-          msg.errorReason ?? '', BigInt(msg.errorCode));
+      if (pendingMedia) {
+        ctx.removeSubscription(errReqId);
+        if (pendingMedia.mediaType === 'video' || pendingMedia.mediaType === 'audio') {
+          ctx.onMediaSubscribeError?.(errReqId, pendingMedia.trackName, pendingMedia.mediaType,
+            msg.errorReason ?? '', BigInt(msg.errorCode), msg.retryInterval);
+        }
       }
 
       // Catalog-bootstrap fetch: INVALID_RANGE (empty track) vs any other

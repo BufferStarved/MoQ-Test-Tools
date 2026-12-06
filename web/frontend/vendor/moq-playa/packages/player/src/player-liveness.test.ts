@@ -7,8 +7,8 @@
  * stream-reset shortened fuse, and the quiet paths (benign resets,
  * pause/resume, destroy mid-incident).
  *
- * Uses real timers with millisecond-scale liveness config — the ladder is
- * wall-clock driven (performance.now), so fake timers would skew it.
+ * Refusal deadlines use fake timers including performance.now. Other cases
+ * use millisecond-scale liveness settings.
  *
  * @module
  */
@@ -18,16 +18,17 @@ import { MoqtPlayer } from './player.js';
 import { PlayerErrorCode } from './errors.js';
 import { PlayerState } from './state.js';
 import type { MoqtPlayerConfig } from './config.js';
-import type { MoqtConnection } from '@moqt/webtransport';
-import type { ControlMessage, DataStreamHeader, MoqtObject } from '@moqt/transport';
-import { varint } from '@moqt/transport';
+import type { MoqtConnection } from '@openmoq/webtransport';
+import type { ControlMessage, DataStreamHeader, MoqtObject } from '@openmoq/transport';
+import { varint } from '@openmoq/transport';
+import type { DataStreamTerminal } from '@openmoq/webtransport';
 
 // ─── Mock adapter (thin copy of the player.test.ts harness) ──────────
 
 function createMockAdapter() {
   let nextRequestId = 1n;
   const adapter: any = {
-    session: { state: 'established', close: vi.fn(() => []) },
+    session: { state: 'established', close: vi.fn(() => []), getSubscription: vi.fn(() => ({ state: 'established' })) },
     onMessage: null,
     onClose: null,
     onError: null,
@@ -44,14 +45,28 @@ function createMockAdapter() {
     unsubscribe: vi.fn(async () => {}),
     fetch: vi.fn(async () => varint(nextRequestId++)),
     fetchCancel: vi.fn(async () => {}),
-    trackStatus: vi.fn(async () => varint(nextRequestId++)),
+    // Mirrors the real contract: the pre-send ownership hook fires between
+    // request-ID allocation and wire emission, so a caller can register before
+    // any response (or a request-stream GOAWAY) can be handled.
+    trackStatus: vi.fn(async (_ns: unknown, _n: unknown, opts?: { onRequestId?: (id: bigint) => void }) => {
+      const requestId = varint(nextRequestId++);
+      opts?.onRequestId?.(BigInt(requestId));
+      return requestId;
+    }),
     subscribeNamespace: vi.fn(async () => varint(nextRequestId++)),
     cancelNamespace: vi.fn(async () => {}),
     close: vi.fn(async () => {}),
     _triggerMessage: (msg: ControlMessage) => adapter.onMessage?.(msg),
     _triggerObject: (streamId: bigint, obj: MoqtObject) => adapter.onObject?.(streamId, obj),
     _triggerDataStream: (streamId: bigint, header: DataStreamHeader) => adapter.onDataStream?.(streamId, header),
-    _triggerStreamClosed: (streamId: bigint, error?: number) => adapter.onStreamClosed?.(streamId, error),
+    /**
+     * Ordinary calls default to the terminal their error code implies: no error
+     * means a peer FIN, a numeric error means a peer reset. Ambiguity tests pass
+     * the kind explicitly — the player accepts only 'fin' as completion evidence,
+     * so an unclassified call would silently stop being a clean FIN.
+     */
+    _triggerStreamClosed: (streamId: bigint, error?: number, terminal?: DataStreamTerminal) =>
+      adapter.onStreamClosed?.(streamId, error, terminal ?? (error === undefined ? 'fin' : 'reset')),
   };
   return adapter;
 }
@@ -108,7 +123,10 @@ async function startPlaying(
 ): Promise<{ player: MoqtPlayer; videoReqId: ReturnType<typeof varint> }> {
   const player = new MoqtPlayer(createConfig(adapter, overrides));
   const loadPromise = player.load();
-  await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+  if (vi.isFakeTimers()) {
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    expect(adapter.connect).toHaveBeenCalled();
+  } else await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
   adapter._connectResolve?.();
   await loadPromise;
 
@@ -120,7 +138,8 @@ async function startPlaying(
     kind: 'data', trackAlias: catalogReqId, groupId: varint(0), subgroupId: varint(0),
     objectId: varint(0), payload: new TextEncoder().encode(CATALOG_JSON),
   } as MoqtObject);
-  await new Promise((r) => setTimeout(r, 0)); // media subscribes are async
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise((r) => setTimeout(r, 0)); // media subscribes are async
 
   const videoReqId = await adapter.subscribe.mock.results[1]?.value;
   const audioReqId = await adapter.subscribe.mock.results[2]?.value;
@@ -180,6 +199,7 @@ describe('media liveness (starvation detection + restart ladder)', () => {
       expect.objectContaining({ type: 'track_restart', mediaType: 'video', trackName: 'video', attempt: 1 }),
     ]));
 
+    expect(player.stats.recoveryActionCount).toBe(recoveries.length);
     feedVideo(adapter); // delivery resumes — ladder ends quietly
     await player.destroy();
   });
@@ -211,6 +231,22 @@ describe('media liveness (starvation detection + restart ladder)', () => {
     await player.destroy();
   });
 
+  it('audio liveness resubscribe retains the configured audio priority', async () => {
+    const adapter = createMockAdapter();
+    adapter.requestUpdate.mockRejectedValue(new Error('request stream gone'));
+    const { player } = await startPlaying(adapter, { subscriberPriority: 64, audioSubscriberPriority: 7 });
+    try {
+      adapter._triggerObject(0n, {
+        kind: 'data', trackAlias: varint(AUDIO_ALIAS), groupId: varint(0), subgroupId: varint(0),
+        objectId: varint(0), payload: new Uint8Array([0x48, 1, 2]),
+      } as MoqtObject);
+      const audioCalls = () => adapter.subscribe.mock.calls.filter(
+        (call: unknown[]) => new TextDecoder().decode(call[1] as Uint8Array) === 'audio');
+      await vi.waitFor(() => expect(audioCalls().length).toBeGreaterThanOrEqual(2), { timeout: 2_000 });
+      expect(audioCalls()[1][2]).toEqual(expect.objectContaining({ subscriberPriority: 7n }));
+    } finally { await player.destroy(); }
+  });
+
   it('exhausted ladder → fatal MEDIA_STARVED + ERROR state', async () => {
     const adapter = createMockAdapter();
     adapter.requestUpdate.mockRejectedValue(new Error('request stream gone'));
@@ -230,6 +266,101 @@ describe('media liveness (starvation detection + restart ladder)', () => {
     await player.destroy();
   });
 
+  describe('restarts the peer refuses but permits retrying (e.g. a relay whose upstream is down)', () => {
+    /** Refuse every later SUBSCRIBE for `name` until `refusing()` turns false. */
+    function refuseResubscribes(adapter: any, name: string, refusing: () => boolean, retryInterval = 1n, sentAt: number[] = []) {
+      const original = adapter.subscribe.getMockImplementation();
+      adapter.subscribe.mockImplementation(async (ns: unknown, n: Uint8Array, opts: unknown) => {
+        const id = await original(ns, n, opts);
+        if (new TextDecoder().decode(n) === name) sentAt.push(performance.now());
+        if (new TextDecoder().decode(n) === name && refusing()) {
+          setTimeout(() => adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: id, errorCode: varint(0),
+            retryInterval: varint(retryInterval), errorReason: 'origin unreachable' } as unknown as ControlMessage), 0);
+        }
+        return id;
+      });
+    }
+    const videoSubscribes = (adapter: any) => adapter.subscribe.mock.calls.filter(
+      (c: any[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'video').length;
+
+    it.each([false, true])('charges retryable refusals by elapsed attempts (recover=%s)', async (recover) => {
+      const adapter = createMockAdapter();
+      adapter.session.draftVersion = adapter.draftVersion = 18;
+      adapter.requestUpdate.mockRejectedValue(new Error('request stream gone'));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+      const { player } = await startPlaying(adapter, {
+        livenessTimeoutMs: 1_000, livenessMaxRestarts: 3, livenessRestartBackoffMs: 20,
+      });
+      const errors: { code: number; message: string }[] = [];
+      const attempts: number[] = [];
+      player.on('error', e => errors.push(e.error));
+      player.on('recovery_action', e => { if (e.action.type === 'track_restart') attempts.push(e.action.attempt); });
+      try {
+        let refusing = true;
+        const sentAt: number[] = [];
+        refuseResubscribes(adapter, 'video', () => refusing, 101n, sentAt);
+        feedVideo(adapter);
+        await vi.advanceTimersByTimeAsync(2_800);
+        expect(player.state).toBe(PlayerState.PLAYING);
+        expect(attempts).toContain(2);
+        expect(videoSubscribes(adapter)).toBeGreaterThan(3);
+        if (recover) {
+          refusing = false;
+          const original = adapter.subscribe.getMockImplementation()!;
+          adapter.subscribe.mockImplementation(async (...args: unknown[]) => {
+            const id = await original(...args);
+            setTimeout(() => {
+              adapter._triggerMessage({ type: 'SUBSCRIBE_OK', requestId: id, trackAlias: varint(60n), parameters: new Map(), trackExtensions: [] } as unknown as ControlMessage);
+              adapter._triggerObject(0n, { kind: 'data', trackAlias: varint(60n), groupId: varint(5), subgroupId: varint(0),
+                objectId: varint(0), payload: new Uint8Array([0xcc]) } as MoqtObject);
+            }, 0);
+            return id;
+          });
+        }
+        await vi.advanceTimersByTimeAsync(recover ? 700 : 6_000);
+        for (let i = 1; i < sentAt.length; i++) expect(sentAt[i]! - sentAt[i - 1]!).toBeGreaterThanOrEqual(100);
+        if (recover) {
+          expect(errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+          expect(player.state).toBe(PlayerState.PLAYING);
+        } else {
+          expect(errors.find(e => e.code === PlayerErrorCode.MEDIA_STARVED)?.message).toMatch(/refused.*code=0x0/);
+          expect(player.state).toBe(PlayerState.ERROR);
+        }
+      } finally { await player.destroy(); vi.useRealTimers(); }
+    });
+
+    it.each([
+      [16, 0n, 0n, 1],
+      [14, 1n, 0n, 2],
+      [18, 0x34n, 1n, 2],
+      [16, 0n, 60_001n, 1],
+    ])('bounds refusal retries on draft %s with code %s and interval %s', async (draft, code, interval, count) => {
+      const adapter = createMockAdapter();
+      adapter.session.draftVersion = adapter.draftVersion = draft;
+      adapter.requestUpdate.mockRejectedValue(new Error('request stream gone'));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+      const { player } = await startPlaying(adapter, { livenessTimeoutMs: 100, livenessMaxRestarts: count });
+      const errors: { code: number; message: string }[] = [];
+      let firstRestartAt = -1, fatalAt = -1;
+      player.on('recovery_action', e => { if (e.action.type === 'track_restart' && firstRestartAt < 0) firstRestartAt = performance.now(); });
+      player.on('error', e => { errors.push(e.error); if (e.error.code === PlayerErrorCode.MEDIA_STARVED) fatalAt = performance.now(); });
+      try {
+        const original = adapter.subscribe.getMockImplementation()!;
+        adapter.subscribe.mockImplementation(async (...args: unknown[]) => {
+          const id = await original(...args);
+          setTimeout(() => adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: id,
+            errorCode: varint(code), retryInterval: varint(interval), errorReason: 'unavailable' } as unknown as ControlMessage), 0);
+          return id;
+        });
+        feedVideo(adapter);
+        await vi.advanceTimersByTimeAsync(450);
+        expect(errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(true);
+        expect(videoSubscribes(adapter)).toBe(1 + count);
+        if (interval === 60_001n) expect(fatalAt - firstRestartAt).toBe(100);
+      } finally { await player.destroy(); vi.useRealTimers(); }
+    });
+  });
+
   it('a data-stream reset shortens the fuse — starvation fires long before the full timeout', async () => {
     const adapter = createMockAdapter();
     // Full timeout far away (5s): only the reset fuse (40ms) can fire below.
@@ -245,6 +376,27 @@ describe('media liveness (starvation detection + restart ladder)', () => {
       expect(recoveries.some((a) => a.type === 'track_restart')).toBe(true);
     }, { timeout: 2_000 });
     feedVideo(adapter); // recover
+    await player.destroy();
+  });
+
+  it('OUR OWN discard does not shorten the fuse — only a peer reset does', async () => {
+    // The reset fuse exists because a peer reset means objects were lost. We
+    // cancel streams routinely (PUBLISH_DONE teardown, STOP_SENDING, track
+    // switches); treating that as evidence of loss restarts a healthy track.
+    const adapter = createMockAdapter();
+    const { player } = await startPlaying(adapter, { livenessTimeoutMs: 5_000 });
+    const recoveries: any[] = [];
+    player.on('recovery_action', (e) => recoveries.push(e.action));
+
+    adapter._triggerDataStream(7n, subgroupHeader(VIDEO_ALIAS));
+    feedVideo(adapter, 7n); // arm
+    // A numeric value alongside a local discard: the adapter holds the code
+    // back today, so this pins the player at its own callback boundary.
+    adapter._triggerStreamClosed(7n, 0x1, 'local-discard');
+
+    // The reset fuse is 40ms and the full timeout is 5s — well clear.
+    await sleep(300);
+    expect(recoveries.filter((a) => a.type === 'track_restart')).toHaveLength(0);
     await player.destroy();
   });
 
@@ -280,6 +432,29 @@ describe('media liveness (starvation detection + restart ladder)', () => {
 
     await sleep(150); // fuse (40ms) would have fired by now if mis-wired
     expect(recoveries.filter((a) => a.type === 'track_restart')).toHaveLength(0);
+    await player.destroy();
+  });
+
+  it('a liveness resubscribe is never attributed to peer backpressure', async () => {
+    // The liveness ladder and the PUBLISH_DONE path share one replacement
+    // helper. A local starvation incident must not publish
+    // `track_resubscribe { trigger: 'too_far_behind' }`, which would tell the
+    // application the peer signalled backpressure when it did not.
+    const adapter = createMockAdapter();
+    adapter.requestUpdate.mockRejectedValue(new Error('request stream gone'));
+    const { player } = await startPlaying(adapter);
+    const recoveries: any[] = [];
+    player.on('recovery_action', (e) => recoveries.push(e.action));
+
+    feedVideo(adapter);
+    await vi.waitFor(() => {
+      expect(recoveries.some((a) => a.type === 'track_restart')).toBe(true);
+    }, { timeout: 2_000 });
+    // Let the ladder escalate to a full resubscribe.
+    await sleep(300);
+
+    expect(recoveries.filter((a) => a.type === 'track_resubscribe')).toHaveLength(0);
+    expect(recoveries.some((a) => a.trigger === 'too_far_behind')).toBe(false);
     await player.destroy();
   });
 
@@ -331,4 +506,103 @@ describe('media liveness (starvation detection + restart ladder)', () => {
     expect(adapter.requestUpdate).not.toHaveBeenCalled();
     await player.destroy();
   });
+});
+
+it.each([[80, 0, true], [80, 0, false], [0, 80, true], [0, 80, false]] as const)(
+  'gives the replacement a full arrival probe (retirement=%s, send=%s, delivery=%s)', async (retirementMs, sendMs, delivery) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+  const adapter = createMockAdapter();
+  adapter.session.draftVersion = adapter.draftVersion = 18;
+  const { player } = await startPlaying(adapter, { livenessTimeoutMs: 100, livenessMaxRestarts: 1 });
+  let sentAt = -1, fatalAt = -1, arrivedAt = -1;
+  player.on('error', e => { if (e.error.code === PlayerErrorCode.MEDIA_STARVED) fatalAt = performance.now(); });
+  adapter.requestUpdate.mockRejectedValue(new Error('refresh unavailable'));
+  adapter.unsubscribe.mockImplementation(async () => {
+    if (retirementMs) await new Promise(resolve => setTimeout(resolve, retirementMs));
+  });
+  const original = adapter.subscribe.getMockImplementation()!;
+  adapter.subscribe.mockImplementation(async (...args: unknown[]) => {
+    if (sendMs) await new Promise(resolve => setTimeout(resolve, sendMs));
+    const id = await original(...args);
+    sentAt = performance.now();
+    if (delivery) setTimeout(() => {
+      arrivedAt = performance.now();
+      adapter._triggerMessage({ type: 'SUBSCRIBE_OK', requestId: id, trackAlias: varint(60n),
+        parameters: new Map(), trackExtensions: [] } as unknown as ControlMessage);
+      adapter._triggerObject(0n, { kind: 'data', trackAlias: varint(60n), groupId: varint(5),
+        subgroupId: varint(0), objectId: varint(0), payload: new Uint8Array([0xcc]) } as MoqtObject);
+    }, 40);
+    return id;
+  });
+  try {
+    feedVideo(adapter);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(sentAt).toBe(192);
+    if (delivery) {
+      expect(arrivedAt - sentAt).toBe(40);
+      expect(fatalAt).toBe(-1);
+      expect(player.state).toBe(PlayerState.PLAYING);
+    } else {
+      expect(fatalAt - sentAt).toBe(100);
+      expect(player.state).toBe(PlayerState.ERROR);
+    }
+  } finally { await player.destroy(); vi.useRealTimers(); }
+});
+
+
+it('bounds a replacement send that never settles', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+  const adapter = createMockAdapter();
+  adapter.draftVersion = adapter.session.draftVersion = 18;
+  const { player } = await startPlaying(adapter, {
+    livenessTimeoutMs: 100, livenessMaxRestarts: 1, connectionTimeoutMs: 100,
+  });
+  adapter.requestUpdate.mockRejectedValue(new Error('refresh unavailable'));
+  adapter.subscribe.mockImplementation(() => new Promise(() => {}));
+  let fatalAt = -1;
+  player.on('error', e => {
+    if (e.error.code === PlayerErrorCode.MEDIA_STARVED && e.error.severity === 'fatal') fatalAt = performance.now();
+  });
+  try {
+    feedVideo(adapter);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(player.state).toBe(PlayerState.ERROR);
+    expect(fatalAt).toBeGreaterThanOrEqual(212);
+    expect(fatalAt).toBeLessThanOrEqual(312);
+  } finally { await player.destroy(); vi.useRealTimers(); }
+});
+
+it('clears the replacement send timer on the first cancellation check after destroy', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+  const adapter = createMockAdapter();
+  adapter.draftVersion = adapter.session.draftVersion = 18;
+  const { player } = await startPlaying(adapter, { livenessTimeoutMs: 1_000, livenessMaxRestarts: 1 });
+  adapter.requestUpdate.mockRejectedValue(new Error('refresh unavailable'));
+  let sentAt = -1;
+  adapter.subscribe.mockImplementation(() => {
+    sentAt = performance.now();
+    return new Promise(() => {});
+  });
+  const scheduled = vi.spyOn(globalThis, 'setTimeout');
+  const cleared = vi.spyOn(globalThis, 'clearTimeout');
+  try {
+    feedVideo(adapter);
+    await vi.advanceTimersByTimeAsync(1_020);
+    expect(sentAt).toBe(1_008);
+    const sendTimers = scheduled.mock.calls.flatMap((call, i) =>
+      call[1] === 250 || call[1] === 1_000 ? [scheduled.mock.results[i]!.value] : [])
+      .filter(timer => !cleared.mock.calls.some(([id]) => id === timer));
+    expect(sendTimers).toHaveLength(1);
+    await player.destroy();
+    const callsAfterDestroy = scheduled.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(250);
+    for (const timer of sendTimers) expect(cleared).toHaveBeenCalledWith(timer);
+    expect(scheduled).toHaveBeenCalledTimes(callsAfterDestroy);
+    expect(player.state).toBe(PlayerState.ENDED);
+  } finally {
+    await player.destroy();
+    scheduled.mockRestore();
+    cleared.mockRestore();
+    vi.useRealTimers();
+  }
 });

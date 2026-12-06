@@ -111,6 +111,8 @@ CSV_COLUMNS = [
     "pkt_retrans",
     "pkt_fec_extra",
     "ts_continuity_counter_errors",
+    # MediaMTX paths_inbound_frames_in_error. Not TR 101 continuity.
+    "inbound_frames_in_error",
     "cmaf_fragment_count",
     "cmaf_seq_gap_count",
     "cmaf_tfdt_gap_count",
@@ -128,6 +130,13 @@ CSV_COLUMNS = [
     "quic_rtt_ms",
     "quic_cwnd_bytes",
     "quic_packets_lost",
+    "moqx_fetch_success",
+    "moqx_cwnd_blocked",
+    "moqx_datagrams_dropped_write",
+    "moqx_persistent_congestion",
+    "moqx_pto",
+    "moqx_object_ack_ms",
+    "moqx_quic_rtt_ms",
     "playback_stats_events",
     "playback_stall_count",
     "playback_frames_rendered",
@@ -146,6 +155,10 @@ CSV_COLUMNS = [
     # on a MoQ leg is indistinguishable from a behind-live leak, which is exactly
     # the wrong call the 2026-08-23 audit made on a CMAF/MSE session.
     "playback_behind_live_sec",
+    # Playa capture-timestamp age, and encode-wallclock → presented wallclock
+    # when the player has a qualified anchor. Blank means no anchor.
+    "playback_capture_age_ms",
+    "playback_encode_to_glass_ms",
     "playback_rebuffer_sec",
     "playback_error_count",
     "e2e_latency_ms",
@@ -336,6 +349,7 @@ class MetricsCollector:
         pkt_retrans: int = 0,
         pkt_fec_extra: int = 0,
         ts_continuity_counter_errors: int = 0,
+        inbound_frames_in_error: int = 0,
         cmaf_fragment_count: int = 0,
         cmaf_seq_gap_count: int = 0,
         cmaf_tfdt_gap_count: int = 0,
@@ -360,6 +374,13 @@ class MetricsCollector:
         quic_rtt_ms: float = 0.0,
         quic_cwnd_bytes: int = 0,
         quic_packets_lost: int = 0,
+        moqx_fetch_success: int = 0,
+        moqx_cwnd_blocked: int = 0,
+        moqx_datagrams_dropped_write: int = 0,
+        moqx_persistent_congestion: int = 0,
+        moqx_pto: int = 0,
+        moqx_object_ack_ms: Optional[float] = None,
+        moqx_quic_rtt_ms: Optional[float] = None,
         playback_stats_events: int = 0,
         playback_stall_count: int = 0,
         playback_frames_rendered: int = 0,
@@ -487,12 +508,11 @@ class MetricsCollector:
             budget = build_latency_budget(
                 pipeline_baseline_ms=baseline_ms,
                 encode_lag_ms=resolved_encode_lag,
-                # upload_latency_ms is startup-only and must not enter the
-                # per-sample chain; no protocol measures steady-state publish
-                # transit yet, so the stage reports as unmeasured.
-                publish_transit_ms=None,
-                # A protocol with no RTT source at all (MoQ today) must land in
-                # `unmeasured`, not report a confident 0 ms network hop.
+                # upload_latency_ms is startup-only. Steady-state publish
+                # transit is moqx object-ack latency when that histogram moved.
+                publish_transit_ms=moqx_object_ack_ms,
+                # 0 means no RTT sample yet (qlog or relay histogram). That hop
+                # stays unmeasured rather than reporting a confident 0 ms.
                 net_rtt_ms=resolved_net_rtt if resolved_net_rtt > 0 else None,
                 packager_transit_ms=packager_transit_ms,
                 playback_buffer_sec=playback_buffer_sec,
@@ -562,6 +582,7 @@ class MetricsCollector:
                 "pkt_retrans": str(pkt_retrans),
                 "pkt_fec_extra": str(pkt_fec_extra),
                 "ts_continuity_counter_errors": str(ts_continuity_counter_errors),
+                "inbound_frames_in_error": str(inbound_frames_in_error),
                 "cmaf_fragment_count": str(cmaf_fragment_count),
                 "cmaf_seq_gap_count": str(cmaf_seq_gap_count),
                 "cmaf_tfdt_gap_count": str(cmaf_tfdt_gap_count),
@@ -579,6 +600,19 @@ class MetricsCollector:
                 "quic_rtt_ms": f"{quic_rtt_ms:.3f}",
                 "quic_cwnd_bytes": str(quic_cwnd_bytes),
                 "quic_packets_lost": str(quic_packets_lost),
+                "moqx_fetch_success": str(moqx_fetch_success),
+                "moqx_cwnd_blocked": str(moqx_cwnd_blocked),
+                "moqx_datagrams_dropped_write": str(moqx_datagrams_dropped_write),
+                "moqx_persistent_congestion": str(moqx_persistent_congestion),
+                "moqx_pto": str(moqx_pto),
+                "moqx_object_ack_ms": (
+                    "" if moqx_object_ack_ms is None else f"{moqx_object_ack_ms:.3f}"
+                ),
+                "moqx_quic_rtt_ms": (
+                    "" if moqx_quic_rtt_ms is None else f"{moqx_quic_rtt_ms:.3f}"
+                ),
+                "playback_capture_age_ms": "",
+                "playback_encode_to_glass_ms": "",
                 "playback_stats_events": str(playback_stats_events),
                 "playback_stall_count": str(playback_stall_count),
                 "playback_frames_rendered": str(playback_frames_rendered),
@@ -822,6 +856,7 @@ class MetricsCollector:
                 "pkt_retrans",
                 "pkt_fec_extra",
                 "ts_continuity_counter_errors",
+                "inbound_frames_in_error",
                 "cmaf_fragment_count",
                 "cmaf_seq_gap_count",
                 "cmaf_tfdt_gap_count",
@@ -833,6 +868,11 @@ class MetricsCollector:
                 "moqx_publish_received",
                 "moqx_publish_done",
                 "quic_packets_lost",
+                "moqx_fetch_success",
+                "moqx_cwnd_blocked",
+                "moqx_datagrams_dropped_write",
+                "moqx_persistent_congestion",
+                "moqx_pto",
                 "encode_frames_total",
                 "encode_frames_dropped",
                 "encode_frames_duped",

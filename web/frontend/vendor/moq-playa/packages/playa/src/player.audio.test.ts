@@ -16,6 +16,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { FrameOutput, MoqtPlayerConfig } from '@openmoq/player';
+import { CanvasRenderer, DeferredAudioOutput } from '@openmoq/browser';
 
 // ─── Mocks ────────────────────────────────────────────────────────────
 
@@ -80,12 +82,18 @@ function mockElement(): any {
 
 // Engine stub — captures the audioOutput factory so we can assert what was passed
 let capturedAudioOutputFactory: (() => unknown) | undefined;
+let capturedCatalogTrackName: string | undefined;
+let capturedFrameOutputFactory: MoqtPlayerConfig['createFrameOutput'];
+let capturedRendererFactory: MoqtPlayerConfig['createRenderer'];
 
-vi.mock('@moqt/player', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@moqt/player')>();
+vi.mock('@openmoq/player', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@openmoq/player')>();
   class MockEngine {
     constructor(config: any) {
       capturedAudioOutputFactory = config.createAudioOutput;
+      capturedCatalogTrackName = config.catalogTrackName;
+      capturedFrameOutputFactory = config.createFrameOutput;
+      capturedRendererFactory = config.createRenderer;
     }
     async load(): Promise<void> {}
     play(): void {}
@@ -106,6 +114,16 @@ vi.mock('@moqt/player', async (importOriginal) => {
 
 // Import AFTER mocks are set up
 const { Player } = await import('./player.js');
+
+describe('Player catalog track name', () => {
+  it.each([undefined, '.catalog'])('passes the optional name %s to the engine', async catalogTrackName => {
+    const player = new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', ...(catalogTrackName === undefined ? {} : { catalogTrackName }),
+    });
+    expect(capturedCatalogTrackName).toBe(catalogTrackName ?? 'catalog');
+    await player.destroy();
+  });
+});
 
 describe('Player — audio activation', () => {
   beforeEach(() => {
@@ -158,7 +176,7 @@ describe('Player — audio activation', () => {
       const p = new Player(mockElement() as HTMLElement, {
         url: 'x', namespace: 'y', audioActivation: 'gesture',
       });
-      const [a, b, c] = await Promise.all([
+      await Promise.all([
         p.prepareAudio(),
         p.prepareAudio(),
         p.prepareAudio(),
@@ -254,5 +272,173 @@ describe('Player — audio activation', () => {
       await result;
       expect(p.muted).toBe(false);
     });
+  });
+});
+
+describe('Player — play()', () => {
+  it('is a no-op while already playing', async () => {
+    const p = new Player(mockElement() as HTMLElement, { url: 'x', namespace: 'y' });
+    await p.load();
+    const plays: unknown[] = [];
+    p.on('play', (e) => plays.push(e));
+    p.play();
+    p.play();
+    expect(plays).toHaveLength(1);
+    expect(p.state).toBe('playing');
+  });
+});
+
+
+describe('Player stats measurement mapping', () => {
+  it.each([250, 0, -5])('forwards legacy age and nullable observations without changing frame semantics: %s', age => {
+    const player = new Player(mockElement() as HTMLElement, { url: 'x', namespace: 'y' });
+    const quality = { totalVideoFrames: 300, droppedVideoFrames: 3, displayedVideoFrames: 297, creationTimeMs: 10 };
+    const presented = { location: { groupId: '1', objectId: '0' }, encodeToPresentationMs: age };
+    (player as unknown as { engine: { stats: object } }).engine.stats = {
+      currentLatencyMs: age, captureTimestampAgeMs: age, videoPlaybackQuality: quality, videoPresentationObservation: presented,
+      framesDecoded: 7, framesRendered: 4, framesDropped: 1,
+    };
+    expect(player.stats).toMatchObject({ latencyMs: age, captureTimestampAgeMs: age, videoPlaybackQuality: quality,
+      videoPresentationObservation: presented, framesDecoded: 7, framesRendered: 4, framesDropped: 1 });
+  });
+
+  it('maps absent optional observations to null rather than measured zero', () => {
+    const player = new Player(mockElement() as HTMLElement, { url: 'x', namespace: 'y' });
+    (player as unknown as { engine: { stats: object } }).engine.stats = { currentLatencyMs: 0 };
+    expect(player.stats).toMatchObject({ latencyMs: 0, captureTimestampAgeMs: null, videoPlaybackQuality: null, videoPresentationObservation: null });
+  });
+});
+
+describe('Player fresh frame output ownership', () => {
+  const clock = { now: () => 1_000_000 };
+  function createPlayer() {
+    return new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', audioActivation: 'gesture',
+    });
+  }
+  function acquire(video = true, audio = true): FrameOutput {
+    expect(capturedFrameOutputFactory).toBeTypeOf('function');
+    return capturedFrameOutputFactory!({ video, audio, clock });
+  }
+  function retire(output: FrameOutput): void {
+    output.videoDecoder?.destroy(); output.renderer?.destroy(); output.audioDecoder?.destroy(); output.audioOutput?.destroy();
+    output.onRetire?.();
+  }
+  it.each([false, true])('replaces only video while preserving audio (activated=%s)', async activated => {
+    const player = createPlayer(), first = acquire();
+    first.onAdopt?.({ playing: false });
+    if (activated) await player.unmute();
+    const before = audioContextConstructorCalls;
+    const state = player as unknown as { renderer: unknown; deferredAudio: unknown; webAudioRequired: boolean };
+    const next = capturedFrameOutputFactory!(Object.assign({ video: true, audio: false, clock }, { scope: 'video' as const }));
+    expect(Reflect.get(next, 'scope')).toBe('video');
+    next.onAdopt?.({ playing: false });
+    expect(state.renderer).toBe(next.renderer);
+    expect(state.deferredAudio).toBe(first.audioOutput);
+    expect(state.webAudioRequired).toBe(true);
+    expect((first.audioOutput as DeferredAudioOutput).isActive).toBe(activated);
+    expect(audioContextConstructorCalls).toBe(before);
+    retire(next);
+    expect(state.deferredAudio).toBe(first.audioOutput);
+    expect(state.webAudioRequired).toBe(true);
+    retire(first); await player.destroy();
+  });
+  it('rechecks video ownership after renderer start and never retires the new owner', async () => {
+    const player = createPlayer(), first = acquire(); first.onAdopt?.({ playing: false });
+    const next = capturedFrameOutputFactory!(Object.assign({ video: true, audio: false, clock }, { scope: 'video' as const }));
+    const successor = acquire();
+    vi.spyOn(next.renderer as CanvasRenderer, 'start').mockImplementation(() => successor.onAdopt?.({ playing: false }));
+    expect(() => next.onAdopt?.({ playing: true })).toThrow(/retired/);
+    retire(next);
+    const state = player as unknown as { renderer: unknown; deferredAudio: unknown };
+    expect(state.renderer).toBe(successor.renderer);
+    expect(state.deferredAudio).toBe(successor.audioOutput);
+    retire(first); retire(successor); await player.destroy();
+  });
+  it('refuses a stale video-only candidate without displacing its successor', async () => {
+    const player = createPlayer(), first = acquire(); first.onAdopt?.({ playing: false });
+    const next = capturedFrameOutputFactory!(Object.assign({ video: true, audio: false, clock }, { scope: 'video' as const }));
+    const successor = acquire(); successor.onAdopt?.({ playing: false });
+    expect(() => next.onAdopt?.({ playing: false })).toThrow(/displaced/);
+    expect((player as unknown as { renderer: unknown }).renderer).toBe(successor.renderer);
+    retire(next); retire(first); retire(successor); await player.destroy();
+  });
+  it('prepares independent inactive adapters without allocating an AudioContext or changing current output', async () => {
+    const player = createPlayer(), before = audioContextConstructorCalls;
+    const current = capturedRendererFactory!();
+    const first = acquire(), next = acquire();
+    expect(first.renderer).not.toBe(current); expect(next.renderer).not.toBe(first.renderer);
+    expect(next.videoDecoder).not.toBe(first.videoDecoder); expect(next.audioDecoder).not.toBe(first.audioDecoder);
+    expect(first.audioOutput).toBeInstanceOf(DeferredAudioOutput);
+    expect((first.audioOutput as DeferredAudioOutput).isActive).toBe(false);
+    expect(audioContextConstructorCalls).toBe(before);
+    expect((player as unknown as { renderer: unknown }).renderer).toBe(current);
+    retire(first); retire(next); await player.destroy(); current.destroy();
+  });
+  it('adopts a fresh deferred output and activates that current graph on the later user gesture', async () => {
+    const player = createPlayer(), before = audioContextConstructorCalls, output = acquire();
+    output.onAdopt?.({ playing: false });
+    expect(audioContextConstructorCalls).toBe(before);
+    expect((player as unknown as { deferredAudio: unknown }).deferredAudio).toBe(output.audioOutput);
+    player.setVolume(0.25); player.mute();
+    await player.unmute();
+    expect(audioContextConstructorCalls).toBe(before + 1); expect(player.volume).toBe(0.25); expect(player.muted).toBe(false);
+    expect((output.audioOutput as DeferredAudioOutput).isActive).toBe(true);
+    retire(output); await player.destroy();
+  });
+  it('does not let retiring a displaced graph clear its adopted successor', async () => {
+    const player = createPlayer(), first = acquire(), next = acquire();
+    first.onAdopt?.({ playing: false }); next.onAdopt?.({ playing: false }); retire(first);
+    expect((player as unknown as { renderer: unknown }).renderer).toBe(next.renderer);
+    expect((player as unknown as { deferredAudio: unknown }).deferredAudio).toBe(next.audioOutput);
+    retire(next); await player.destroy();
+  });
+  it('keeps a paused graph stopped and leaves its explicit preview tick to the engine', async () => {
+    const player = createPlayer(); player.pause();
+    const output = acquire(true, false), renderer = output.renderer as CanvasRenderer;
+    const tick = vi.spyOn(renderer, 'renderTick');
+    const start = vi.spyOn(renderer, 'start');
+    output.onAdopt?.({ playing: false }); await Promise.resolve();
+    expect(tick).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
+    expect(output.renderer?.renderTick).toBeTypeOf('function');
+    retire(output);
+    const abandoned = acquire(true, false), abandonedRenderer = abandoned.renderer as CanvasRenderer;
+    const lateTick = vi.spyOn(abandonedRenderer, 'renderTick'); abandoned.onAdopt?.({ playing: false });
+    await player.destroy(); await Promise.resolve(); expect(lateTick).not.toHaveBeenCalled(); retire(abandoned);
+  });
+  it('stops rendering immediately but leaves native destruction to the engine owner', async () => {
+    const player = createPlayer(), renderer = capturedRendererFactory!() as CanvasRenderer;
+    const stop = vi.spyOn(renderer, 'stop'), destroy = vi.spyOn(renderer, 'destroy');
+    await player.destroy(); expect(stop).toHaveBeenCalled(); expect(destroy).not.toHaveBeenCalled();
+    // The engine is a stub in this suite; discharge its native ownership here.
+    renderer.destroy();
+  });
+  it('does not silently use browser preparation when startup adapters were replaced', async () => {
+    const player = new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', audioActivation: 'gesture',
+      moqtPlayerConfig: { createRenderer: () => new CanvasRenderer(mockElement() as HTMLCanvasElement) },
+    });
+    expect(capturedFrameOutputFactory).toBeUndefined(); await player.destroy();
+  });
+  it('preserves an explicit custom preparation factory alongside startup overrides', async () => {
+    const createFrameOutput = vi.fn(() => ({}));
+    const player = new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', audioActivation: 'gesture',
+      moqtPlayerConfig: { createRenderer: () => new CanvasRenderer(mockElement() as HTMLCanvasElement), createFrameOutput },
+    });
+    expect(capturedFrameOutputFactory).toBe(createFrameOutput); await player.destroy();
+  });
+  it('does not restart a renderer when volume application destroys the embedding during adoption', async () => {
+    const video = mockElement(); let armed = false, destroying: Promise<void> | undefined;
+    const player = new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', video: video as HTMLVideoElement, audioActivation: 'gesture',
+    });
+    Object.defineProperty(video, 'volume', { get: () => 1, set() {
+      if (armed) { armed = false; destroying = player.destroy(); }
+    } });
+    const output = acquire(true, false), start = vi.spyOn(output.renderer as CanvasRenderer, 'start');
+    armed = true;
+    expect(() => output.onAdopt?.({ playing: true })).toThrow(/retired/);
+    expect(start).not.toHaveBeenCalled(); await destroying; retire(output);
   });
 });

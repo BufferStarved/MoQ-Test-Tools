@@ -1,30 +1,13 @@
-diff --git b/packages/playa/src/player.ts a/packages/playa/src/player.ts
-index 54cfe31..37163e9 100644
---- b/packages/playa/src/player.ts
-+++ a/packages/playa/src/player.ts
-@@ -307,7 +307,14 @@ export class Player {
+diff --git a/packages/playa/src/player.ts b/packages/playa/src/player.ts
+--- a/packages/playa/src/player.ts
++++ b/packages/playa/src/player.ts
+@@ -388,7 +388,8 @@ export class Player {
+   play(): void {
+     if (this.engine.state === 'error' || this.engine.state === 'ended') throw new Error('Cannot play after playback terminated');
+     // Idempotent while playing: autoplay and an explicit play() after load()
+-    // must not race into a playing → playing transition.
++    // must not race into a playing → playing transition. A thrown second
++    // play() used to skip renderer.start() (catalog-ready, rendered=0).
+     if (this._state === 'playing') return;
      if (this.options.audioActivation !== 'gesture') {
        this.ensureAudioContext();
-     }
--    this.engine.play();
-+    // catalog_received fires before createRenderer. A second play() used
-+    // to throw PLAYING→PLAYING and skip renderer.start() — decoded frames
-+    // sat in CanvasRenderer with no rAF loop (rendered=0).
-+    try {
-+      this.engine.play();
-+    } catch {
-+      // already playing
-+    }
-     this.renderer?.start();
-     this.timeCtrl?.start();
-     this.startStatsTimer();
-@@ -532,6 +539,9 @@ export class Player {
-         createAudioDecoder: () => new WebCodecsAudioDecoder(),
-         createRenderer: () => {
-           this.renderer = new CanvasRenderer(this.canvas!, { clock: this.audioClock });
-+          if (this._state === 'playing') {
-+            this.renderer.start();
-+          }
-           return this.renderer;
-         },
-         createAudioOutput: () => {

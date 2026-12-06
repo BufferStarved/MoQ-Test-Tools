@@ -1,0 +1,71 @@
+{
+  "name": "@openmoq/devtools",
+  "version": "0.7.0",
+  "description": "Opt-in bounded diagnostics for Playa developer tools.",
+  "license": "Apache-2.0",
+  "author": "OpenMOQ (https://github.com/openmoq)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./player": {
+      "types": "./dist/player.d.ts",
+      "import": "./dist/player.js"
+    },
+    "./connection": {
+      "types": "./dist/connection.d.ts",
+      "import": "./dist/connection.js"
+    }
+  },
+  "files": [
+    "dist",
+    "CAPTURE.md",
+    "PLAYER.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openmoq/moq-playa.git",
+    "directory": "packages/devtools"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test:browser": "node test/page-bridge.mjs"
+  },
+  "dependencies": {
+    "@openmoq/devtools-protocol": "file:../devtools-protocol",
+    "@openmoq/transport": "file:../transport"
+  },
+  "typesVersions": {
+    "*": {
+      "player": [
+        "dist/player.d.ts"
+      ],
+      "connection": [
+        "dist/connection.d.ts"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@openmoq/player": "file:../player",
+    "@openmoq/webtransport": "file:../webtransport"
+  },
+  "peerDependenciesMeta": {
+    "@openmoq/player": {
+      "optional": true
+    },
+    "@openmoq/webtransport": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@openmoq/player": "file:../player",
+    "@openmoq/webtransport": "file:../webtransport"
+  }
+}

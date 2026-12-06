@@ -1,7 +1,7 @@
 {
-  "name": "@moqt/webtransport",
-  "version": "0.5.7",
-  "description": "Media over QUIC Transport (MoQT) session over WebTransport \u2014 the WebTransport binding for @moqt/transport.",
+  "name": "@openmoq/webtransport",
+  "version": "0.7.0",
+  "description": "Media over QUIC Transport (MoQT) session over WebTransport \u2014 the WebTransport binding for @openmoq/transport.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
   "contributors": [
@@ -18,6 +18,10 @@
     "./browser": {
       "import": "./dist/browser/index.js",
       "default": "./dist/browser/index.js"
+    },
+    "./stats": {
+      "types": "./dist/stats.d.ts",
+      "import": "./dist/stats.js"
     }
   },
   "files": [
@@ -46,10 +50,17 @@
     "access": "public"
   },
   "dependencies": {
-    "@moqt/transport": "file:../transport"
+    "@openmoq/transport": "file:../transport"
   },
   "scripts": {
     "build": "tsc && tsup",
     "build:browser": "tsup"
+  },
+  "typesVersions": {
+    "*": {
+      "stats": [
+        "./dist/stats.d.ts"
+      ]
+    }
   }
 }

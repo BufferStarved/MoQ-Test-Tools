@@ -92,23 +92,43 @@ export const CMAF_JOINED_PLAYHEAD_SEC = 0.25;
 /** Same class of late-frame floor as the previous inline CMAF config. */
 export const CMAF_LATE_FRAME_THRESHOLD_MS = 400;
 
+function relayHostname(relayUrl: string | undefined): string {
+  if (!relayUrl) return "";
+  try {
+    return new URL(relayUrl).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** Local moqx keeps the catalog in the retained group. AbsoluteStart is 0x10. */
+export function moqRelayKeepsRetainedCatalog(relayUrl: string | undefined): boolean {
+  const host = relayHostname(relayUrl);
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
 /**
  * How playa retrieves the catalog track.
  *
- * CMAF on current moqx is a one-shot group-0 object. Playa `auto` issues
- * SUBSCRIBE LargestObject + Joining FETCH. FETCH invalid-range parks in
- * indefinite empty-wait; a later one-shot object is not on the live tail
- * (headed `bench-c5fc1536`: namespace live, `video_time=0`, catalog pending).
- * Fallback AbsoluteStart then REJECTS MSF-01 (`initDataList`) unless the
- * explicit compatibility hatch is set. `subscribe` is that hatch:
- * AbsoluteStart{0,0}, no FETCH, accepts MSF-01.
+ * Public moqx (`:14433`, image 71fab3a) stores a one-shot group-0 object.
+ * Playa `auto` issues SUBSCRIBE LargestObject + Joining FETCH. FETCH
+ * invalid-range parks in an indefinite empty-wait; a later one-shot object
+ * is not on the live tail (headed `bench-c5fc1536`). `subscribe` is the
+ * hatch: AbsoluteStart{0,0}, no FETCH, accepts MSF-01.
+ *
+ * Local moqx (current main) answers that AbsoluteStart with track_not_exist
+ * 0x10. The object is the retained group, which Joining FETCH reads. Loopback
+ * relays use `auto`.
  *
  * LOC live-writes the catalog and keeps the track fetchable — keep `auto`.
  */
 export function moqCatalogBootstrap(
   mediaPackaging: "cmaf" | "loc",
+  relayUrl?: string,
 ): "auto" | "subscribe" {
-  return mediaPackaging === "cmaf" ? "subscribe" : "auto";
+  if (mediaPackaging !== "cmaf") return "auto";
+  if (moqRelayKeepsRetainedCatalog(relayUrl)) return "auto";
+  return "subscribe";
 }
 
 /**

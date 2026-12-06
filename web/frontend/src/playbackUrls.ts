@@ -472,6 +472,15 @@ function parseStreamId(
       }
     }
     if (protocol === "webrtc" && ingestEndpointId && isMediaMtxManaged(ingestEndpointId)) {
+      try {
+        const url = new URL(endpointUrl);
+        const parts = url.pathname.split("/").filter(Boolean);
+        if (parts.length > 0 && parts[0] !== "whip" && parts[0] !== "whep") {
+          return parts[0];
+        }
+      } catch {
+        /* standing MediaMTX path */
+      }
       return MEDIAMTX_PATH;
     }
     if (protocol === "moq") {
@@ -557,28 +566,37 @@ function zixiWebRtcEmbedUrl(host: string, streamId: string): string {
   return `http://${host}:${ZIXI_UI_PORT}/webrtc.html?stream=${encodeURIComponent(streamId)}`;
 }
 
-/** Browser-facing MediaMTX host — never 127.0.0.1 from co-located publish URLs. */
-function mediaMtxPublicHost(host: string | null | undefined): string {
+/** Browser-facing MediaMTX host.
+ *  Cloud publish URLs rewritten to 127.0.0.1 still play from the public IP.
+ *  Local test ingest ids stay on this Mac. */
+function mediaMtxPublicHost(host: string | null | undefined, ingestEndpointId = ""): string {
   const h = (host || "").trim();
+  const localStack = ingestEndpointId.startsWith("local_") && ingestEndpointId.endsWith("_mediamtx");
+  if (localStack) {
+    if (!h || h === "localhost" || h === "::1") {
+      return "127.0.0.1";
+    }
+    return h;
+  }
   if (!h || h === "127.0.0.1" || h === "localhost" || h === "::1") {
     return "34.9.217.178";
   }
   return h;
 }
 
-function mediaMtxHlsUrl(host: string, path: string): string {
+function mediaMtxHlsUrl(host: string, path: string, ingestEndpointId = ""): string {
   const clean = (path || MEDIAMTX_PATH).replace(/^\/+|\/+$/g, "") || MEDIAMTX_PATH;
-  return `http://${mediaMtxPublicHost(host)}:${MEDIAMTX_HLS_PORT}/${encodeURIComponent(clean)}/index.m3u8`;
+  return `http://${mediaMtxPublicHost(host, ingestEndpointId)}:${MEDIAMTX_HLS_PORT}/${encodeURIComponent(clean)}/index.m3u8`;
 }
 
-function mediaMtxWhepUrl(host: string, path: string): string {
+function mediaMtxWhepUrl(host: string, path: string, ingestEndpointId = ""): string {
   const clean = (path || MEDIAMTX_PATH).replace(/^\/+|\/+$/g, "") || MEDIAMTX_PATH;
-  return `http://${mediaMtxPublicHost(host)}:${MEDIAMTX_WEBRTC_PORT}/${encodeURIComponent(clean)}/whep`;
+  return `http://${mediaMtxPublicHost(host, ingestEndpointId)}:${MEDIAMTX_WEBRTC_PORT}/${encodeURIComponent(clean)}/whep`;
 }
 
-function mediaMtxLlDashUrl(host: string, path: string): string {
+function mediaMtxLlDashUrl(host: string, path: string, ingestEndpointId = ""): string {
   const clean = (path || MEDIAMTX_PATH).replace(/^\/+|\/+$/g, "") || MEDIAMTX_PATH;
-  return `http://${mediaMtxPublicHost(host)}:${MEDIAMTX_LLDASH_PORT}/${encodeURIComponent(clean)}/manifest.mpd`;
+  return `http://${mediaMtxPublicHost(host, ingestEndpointId)}:${MEDIAMTX_LLDASH_PORT}/${encodeURIComponent(clean)}/manifest.mpd`;
 }
 
 export function defaultWhepPlaybackUrl(host: string, streamId: string): string {
@@ -656,7 +674,7 @@ export function resolvePlaybackTarget(options: {
   // so we never point :8889 WHEP at a Broadcaster host.
   const whepUrl =
     options.whepPlaybackUrl?.trim() ||
-    (mediamtx ? mediaMtxWhepUrl(resolvedHost, pathId) : "");
+    (mediamtx ? mediaMtxWhepUrl(resolvedHost, pathId, options.ingestEndpointId) : "");
   const moqRelayFromField = options.moqRelayUrl?.trim() || "";
   const moqRelayFromEndpoint =
     options.protocol === "moq" && options.endpointUrl.trim()
@@ -735,13 +753,13 @@ export function resolvePlaybackTarget(options: {
 
   if (engine === "mpegts") {
     if (mediamtx) {
-      const hlsUrl = mediaMtxHlsUrl(resolvedHost, pathId);
+      const hlsUrl = mediaMtxHlsUrl(resolvedHost, pathId, options.ingestEndpointId);
       return {
         engine: "mpegts",
         url: mediaMtxMpegTsRemuxUrl(hlsUrl),
         label: "MPEG-TS (MediaMTX remux)",
         streamId: pathId,
-        host: mediaMtxPublicHost(resolvedHost),
+        host: mediaMtxPublicHost(resolvedHost, options.ingestEndpointId),
       };
     }
     return {
@@ -758,10 +776,10 @@ export function resolvePlaybackTarget(options: {
     if (useLlDash) {
       return {
         engine: "dash",
-        url: mediaMtxLlDashUrl(resolvedHost, pathId),
+        url: mediaMtxLlDashUrl(resolvedHost, pathId, options.ingestEndpointId),
         label: "LL-DASH (dash.js)",
         streamId: pathId,
-        host: mediaMtxPublicHost(resolvedHost),
+        host: mediaMtxPublicHost(resolvedHost, options.ingestEndpointId),
         note: "lowLatencyDash",
       };
     }
@@ -783,7 +801,7 @@ export function resolvePlaybackTarget(options: {
     return {
       engine: "hls",
       url: useMediaMtxHls
-        ? mediaMtxHlsUrl(resolvedHost, pathId)
+        ? mediaMtxHlsUrl(resolvedHost, pathId, options.ingestEndpointId)
         : zixiHlsUrl(resolvedHost, streamId, dvr),
       label: useMediaMtxHls
         ? "LL-HLS (hls.js)"

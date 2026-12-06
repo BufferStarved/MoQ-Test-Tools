@@ -1,7 +1,7 @@
 {
-  "name": "@moqt/transport",
-  "version": "0.5.7",
-  "description": "Sans-I/O protocol core for Media over QUIC Transport (MoQT): wire codec and session state machine for draft-14/16/18, with no I/O.",
+  "name": "@openmoq/transport",
+  "version": "0.7.0",
+  "description": "Sans-I/O protocol core for Media over QUIC Transport (MoQT): wire codec and session state machine for draft-14/16/18/22, with no I/O. Draft 23 is opt-in, not tested against an independent draft-23 peer.",
   "license": "Apache-2.0",
   "author": "OpenMOQ (https://github.com/openmoq)",
   "contributors": [
@@ -10,10 +10,21 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "trace-recorder": [
+        "./dist/qlog/trace-recorder.d.ts"
+      ]
+    }
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./trace-recorder": {
+      "types": "./dist/qlog/trace-recorder.d.ts",
+      "import": "./dist/qlog/trace-recorder.js"
     },
     "./browser": {
       "import": "./dist/browser/index.js",

@@ -13,14 +13,18 @@
  */
 
 import { varint, type Varint } from '../primitives/varint.js';
-import { readLocation } from '../primitives/location.js';
+import { readLocation, writeLocation, locationEncodingLength } from '../primitives/location.js';
 
 /** vi64 ceiling (2^64 − 1) — the widest Location component any draft can
  *  encode; resume-provider results above it are unencodable, so they fail
  *  closed (kept local: the sans-I/O session imports no wire modules). */
 const MAX_VI64 = 18446744073709551615n;
-import { encodeSubscriptionFilter, validateSubscriptionFilter, decodeSubscriptionFilter, type SubscriptionFilter } from '../control/subscription-filter.js';
+import {
+  encodeFillParameters, encodeSubscriptionFilter, validateSubscriptionFilter, decodeSubscriptionFilter, subscriptionWindow, type SubscriptionFilter,
+  isRelativeLocationFilter,
+} from '../control/subscription-filter.js';
 import { resolveJoiningFetchRange } from './joining.js';
+import { decodeFillParameters, resolveFillWindow, type FillOptions } from '../control/fill-parameters.js';
 import { validateTrackNamespace, validateTrackNamespacePrefix, validateFullTrackName, isReservedSessionNamespace, isReservedDotNamespace } from '../primitives/bytes.js';
 import { SessionError as SessionErrorCode, RequestError as RequestErrorCode } from '../errors.js';
 import type {
@@ -42,6 +46,7 @@ import type {
   FetchOk,
   FetchCancel,
   PublishDone,
+  PublishStateNotify,
   Unsubscribe,
   Goaway,
   MaxRequestId,
@@ -75,11 +80,13 @@ import {
   type NotifyNamespaceAction,
 } from './types.js';
 import { SetupGate, SetupError } from './setup.js';
-import { RequestIdAllocator, RequestIdError } from './request-id.js';
+import { RequestIdAllocator, RequestIdError, RequestIdTrackingLimitError } from './request-id.js';
 import { getProtocolProfile, type ProtocolProfile } from '../profile.js';
 import type { RequestEndpoint } from './request-endpoint.js';
-import { SubscriptionStateMachine } from './subscription.js';
+import { RequestCounters } from './request-stats.js';
+import { SendCounters, type SessionStats, type PublicationSendStats, ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
 import { FetchStateMachine } from './fetch.js';
+import { supportedPropertyFault } from '../control/property-semantics.js';
 import type { GroupOrder } from '../data/types.js';
 import { NamespaceStateMachine } from './namespace.js';
 import { TrackAliasManager } from './track-alias.js';
@@ -87,6 +94,7 @@ import { MessageParam } from '../control/parameters.js';
 import type { Parameters, ParameterValue, TrackProperties } from '../control/messages.js';
 import { AuthTokenCache, AuthCacheError } from './auth-cache.js';
 import { AliasType, parseAuthorizationToken, parseAuthorizationToken18, type AuthorizationToken, type ResolvedToken } from '../control/auth-token.js';
+import { DEFAULT_DRAFT_VERSION, isDraft22, isDraft23, isRequestStreamDraft } from '../versions.js';
 
 /**
  * Set of known message parameter type codes.
@@ -203,6 +211,133 @@ const VALID_PARAMS_FOR_MESSAGE_TYPE_18: Map<bigint, Set<string>> = new Map([
   [MessageParam.TRACK_NAMESPACE_PREFIX as bigint, new Set(['REQUEST_UPDATE'])],
 ]);
 
+// ─── draft-22 message parameters (draft-22 §9.20, §16.7) ─────────────
+
+/** draft-22 FILL_PARAMETERS (§9.20.15). */
+const FILL_PARAMETERS = 0x23n;
+
+/** draft-22 Range Filters (§3.3.2): SUBGROUP, OBJECTID, PRIORITY, OBJECT_PROPERTY, TRACK_PROPERTY. */
+const RANGE_FILTER_PARAMS_22 = new Set<bigint>([0x25n, 0x26n, 0x27n, 0x28n, 0x29n]);
+
+/** Every draft-22 message parameter (draft-22 §16.7). */
+const KNOWN_MESSAGE_PARAMS_22 = new Set<bigint>([
+  ...KNOWN_MESSAGE_PARAMS_18,
+  FILL_PARAMETERS,
+  ...RANGE_FILTER_PARAMS_22,
+  0x35n, // INCLUDE_PROPERTIES
+]);
+
+/**
+ * draft-22 message-parameter scope table (§9.20). The same keys as the draft-18
+ * table plus PUBLISH_STATE_NOTIFY; PUBLISH_OK carries only EXPIRES (the
+ * subscription parameters moved to PUBLISH and REQUEST_UPDATE), 0x21 is the
+ * LOCATION_FILTER, which FETCH and PUBLISH_STATE_NOTIFY also carry, and FETCH
+ * gains GROUP_ORDER and SUBSCRIBER_PRIORITY. SUBSCRIBE_TRACKS inherits the
+ * SUBSCRIBE parameter scope under 9.18.1.
+ */
+const VALID_PARAMS_FOR_MESSAGE_TYPE_22: Map<bigint, Set<string>> = new Map([
+  [MessageParam.OBJECT_DELIVERY_TIMEOUT as bigint, new Set(['SUBSCRIBE', 'PUBLISH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.AUTHORIZATION_TOKEN as bigint, new Set([
+    'PUBLISH', 'SUBSCRIBE', 'REQUEST_UPDATE', 'SUBSCRIBE_NAMESPACE', 'SUBSCRIBE_TRACKS',
+    'PUBLISH_NAMESPACE', 'TRACK_STATUS', 'FETCH',
+  ])],
+  [MessageParam.RENDEZVOUS_TIMEOUT as bigint, new Set(['SUBSCRIBE', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.SUBGROUP_DELIVERY_TIMEOUT as bigint, new Set(['SUBSCRIBE', 'PUBLISH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.EXPIRES as bigint, new Set(['SUBSCRIBE_OK', 'PUBLISH', 'PUBLISH_OK', 'REQUEST_UPDATE_OK',
+    'SUBSCRIBE_NAMESPACE_OK', 'SUBSCRIBE_TRACKS_OK', 'PUBLISH_NAMESPACE_OK'])],
+  [MessageParam.LARGEST_OBJECT as bigint, new Set([
+    'SUBSCRIBE_OK', 'PUBLISH', 'REQUEST_UPDATE_OK', 'TRACK_STATUS_OK', 'PUBLISH_STATE_NOTIFY',
+  ])],
+  [MessageParam.FILL_TIMEOUT as bigint, new Set(['FETCH'])],
+  [MessageParam.FORWARD as bigint, new Set(['SUBSCRIBE', 'REQUEST_UPDATE', 'PUBLISH', 'SUBSCRIBE_TRACKS', 'PUBLISH_STATE_NOTIFY'])],
+  [MessageParam.SUBSCRIBER_PRIORITY as bigint, new Set(['SUBSCRIBE', 'FETCH', 'REQUEST_UPDATE', 'PUBLISH', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.SUBSCRIPTION_FILTER as bigint, new Set([
+    'SUBSCRIBE', 'REQUEST_UPDATE', 'PUBLISH', 'FETCH', 'SUBSCRIBE_TRACKS', 'PUBLISH_STATE_NOTIFY',
+  ])],
+  [MessageParam.GROUP_ORDER as bigint, new Set(['SUBSCRIBE', 'FETCH', 'PUBLISH', 'SUBSCRIBE_TRACKS'])],
+  [FILL_PARAMETERS, new Set(['SUBSCRIBE', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [0x25n, new Set(['SUBSCRIBE', 'FETCH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [0x26n, new Set(['SUBSCRIBE', 'FETCH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [0x27n, new Set(['SUBSCRIBE', 'FETCH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [0x28n, new Set(['SUBSCRIBE', 'FETCH', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [0x29n, new Set(['REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.NEW_GROUP_REQUEST as bigint, new Set(['SUBSCRIBE', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS'])],
+  [MessageParam.TRACK_NAMESPACE_PREFIX as bigint, new Set(['REQUEST_UPDATE'])],
+  [0x35n, new Set(['SUBSCRIBE', 'FETCH', 'TRACK_STATUS', 'SUBSCRIBE_TRACKS'])],
+]);
+
+// ─── draft-23 message parameters (draft-23 §9.19, Table 7) ───────────
+
+/** draft-23 SUBSCRIBE_TRACKS_ID (§9.19.21): a PUBLISH's originating SUBSCRIBE_TRACKS. */
+const SUBSCRIBE_TRACKS_ID = 0x36n;
+
+/**
+ * Every draft-23 message parameter. FORWARD (0x10) stands for PAUSED (0x11):
+ * the codec rewrites it, so the session keeps the draft-22 semantic parameter.
+ */
+const KNOWN_MESSAGE_PARAMS_23 = new Set<bigint>([...KNOWN_MESSAGE_PARAMS_22, SUBSCRIBE_TRACKS_ID]);
+
+/**
+ * draft-23 message-parameter scope table (§9.19). Draft 22's, except that
+ * EXPIRES may appear in any REQUEST_OK and in FETCH_OK, LARGEST_OBJECT in
+ * FETCH_OK, FILL_PARAMETERS in PUBLISH, SUBSCRIBE_TRACKS_ID in PUBLISH, and
+ * RENDEZVOUS_TIMEOUT and NEW_GROUP_REQUEST no longer in SUBSCRIBE_TRACKS
+ * (§3.6.2). NAMESPACE has no parameters.
+ */
+const VALID_PARAMS_FOR_MESSAGE_TYPE_23: Map<bigint, Set<string>> = new Map([
+  ...VALID_PARAMS_FOR_MESSAGE_TYPE_22,
+  [MessageParam.RENDEZVOUS_TIMEOUT as bigint, new Set(['SUBSCRIBE'])],
+  [MessageParam.EXPIRES as bigint, new Set(['SUBSCRIBE_OK', 'PUBLISH', 'PUBLISH_OK', 'REQUEST_UPDATE_OK', 'TRACK_STATUS_OK',
+    'SUBSCRIBE_NAMESPACE_OK', 'SUBSCRIBE_TRACKS_OK', 'PUBLISH_NAMESPACE_OK', 'FETCH_OK'])],
+  [MessageParam.LARGEST_OBJECT as bigint, new Set([
+    'SUBSCRIBE_OK', 'PUBLISH', 'REQUEST_UPDATE_OK', 'TRACK_STATUS_OK', 'PUBLISH_STATE_NOTIFY', 'FETCH_OK',
+  ])],
+  [FILL_PARAMETERS, new Set(['SUBSCRIBE', 'REQUEST_UPDATE', 'SUBSCRIBE_TRACKS', 'PUBLISH'])],
+  [MessageParam.NEW_GROUP_REQUEST as bigint, new Set(['SUBSCRIBE', 'REQUEST_UPDATE'])],
+  [SUBSCRIBE_TRACKS_ID, new Set(['PUBLISH'])],
+]);
+
+function isLocationValue(v: unknown): v is { group: bigint; object: bigint } {
+  return typeof v === 'object' && v !== null && !(v instanceof Uint8Array) && !Array.isArray(v)
+    && 'group' in v && 'object' in v;
+}
+
+/**
+ * The last Location a FETCH requested, inclusive. A FETCH's End Object is
+ * carried as End Object + 1, and 0 selects the whole End Group. `undefined`
+ * when the request has no range (a Joining FETCH).
+ */
+function locationBefore(a: { group: bigint; object: bigint }, b: { group: bigint; object: bigint }): boolean {
+  return a.group < b.group || (a.group === b.group && a.object < b.object);
+}
+
+/**
+ * draft-23 §3.2 / §9.3: the parameters of the REQUEST_OK that answers a FETCH.
+ * When Largest Object falls inside the requested range the response ends there
+ * and LARGEST_OBJECT MUST be present, so `options.largestObject` is sent when it
+ * lies within the range. `endLocation` is not used: callers disagree on whether
+ * it is inclusive. Parameters the caller sets explicitly are kept.
+ */
+function fetchOkParameters23(fetch: FetchStateMachine, options: FetchAcceptOptions): Parameters {
+  const parameters: Parameters = new Map(options.parameters ?? []);
+  const explicit = parameters.get(MessageParam.LARGEST_OBJECT as bigint);
+  const largest = explicit === undefined ? options.largestObject : explicit[0];
+  if (largest === undefined && explicit === undefined) return parameters;
+  if (!isLocationValue(largest)) throw new SessionError('LARGEST_OBJECT must be a Location', 'INVALID_STATE');
+  const start = fetch.startGroup === undefined ? undefined : { group: fetch.startGroup, object: fetch.startObject ?? 0n };
+  if (start !== undefined && locationBefore(largest, start)) {
+    // §3.2: a Start Location past Largest Object is INVALID_RANGE, not an OK.
+    throw new SessionError(`Largest Object ${largest.group}/${largest.object} is before the FETCH start`, 'INVALID_STATE');
+  }
+  // Explicit parameters take precedence, but cannot bypass the range validation.
+  if (explicit !== undefined) return parameters;
+  const requestedEnd = requestedFetchEnd(fetch);
+  if (requestedEnd === undefined || !locationBefore(requestedEnd, largest)) {
+    parameters.set(MessageParam.LARGEST_OBJECT as bigint, [{ group: largest.group, object: largest.object }]);
+  }
+  return parameters;
+}
+
 /**
  * Whether two Track Namespace Prefixes overlap: one is a (field-wise) prefix of
  * the other, so a single PUBLISH_NAMESPACE could match both. Used to reject an
@@ -279,16 +414,35 @@ export interface SetupOptions {
    * @see draft-ietf-moq-transport-16 §9.3.1.5
    */
   authTokens?: Uint8Array[];
+  /**
+   * draft-22 §9.1.7: the MAX_REQUEST_UPDATES to advertise, the number of
+   * unanswered REQUEST_UPDATEs per request stream we accept. Omitted (or 0)
+   * means no limit; ignored before draft 22.
+   */
+  maxRequestUpdates?: bigint;
 }
 
-/**
- * Options for creating a subscription.
- */
-/**
- * Options for creating a subscription.
- * @see draft-ietf-moq-transport-16 §9.2.2
- */
-export interface SubscribeOptions {
+/** Explicit request credentials for sans-I/O callers. */
+export interface AuthorizationOptions {
+  /** Serialized MoQ Token structures, not bare CAT bytes. May repeat. */
+  authTokens?: readonly Uint8Array[];
+}
+
+function authorizationParameters(options: AuthorizationOptions, base?: Parameters): Parameters {
+  const parameters: Parameters = new Map(base);
+  if (options.authTokens !== undefined) {
+    if (parameters.has(MessageParam.AUTHORIZATION_TOKEN)) {
+      throw new SessionError('Specify authTokens or AUTHORIZATION_TOKEN parameters, not both', 'INVALID_STATE');
+    }
+    if (options.authTokens.length > 0) {
+      parameters.set(MessageParam.AUTHORIZATION_TOKEN, options.authTokens.map(token => Uint8Array.from(token)));
+    }
+  }
+  return parameters;
+}
+
+/** Options for creating a subscription (draft-16 section 9.2.2). */
+export interface SubscribeOptions extends AuthorizationOptions {
   /** §9.2.2.2: Duration in milliseconds. MUST be > 0. */
   deliveryTimeout?: Varint;
   /** §9.2.2.3: Priority relative to other subscriptions. Range 0-255. Lower = higher priority. */
@@ -305,13 +459,22 @@ export interface SubscribeOptions {
    * If omitted, the subscription is unfiltered (all objects pass).
    */
   subscriptionFilter?: SubscriptionFilter;
+  /**
+   * draft-22 §3.4 only: FILL_PARAMETERS. The publisher delivers the fill range on
+   * a fill fetch stream whose FETCH_HEADER carries this SUBSCRIBE's Request ID;
+   * the stream ends with a FIN when complete, or is reset when the fill fails.
+   * `filter` is the fill's Location filter (e.g. `RelativeStart` 1 for the
+   * current group); without it the fill inherits the subscription filter. This replaces
+   * the Joining FETCH, which draft 22 removed.
+   */
+  fill?: FillOptions;
 }
 
 /**
  * Options for sending a REQUEST_UPDATE.
  * @see draft-ietf-moq-transport-16 §9.11
  */
-export interface RequestUpdateOptions {
+export interface RequestUpdateOptions extends AuthorizationOptions {
   forward?: ForwardStateValue;
   /** §9.2.2.3: SUBSCRIBER_PRIORITY MAY appear in REQUEST_UPDATE. */
   subscriberPriority?: Varint;
@@ -333,12 +496,17 @@ export interface RequestUpdateOptions {
    * a draft-18-only concept; there is no such update in draft-14/16).
    */
   trackNamespacePrefix?: Uint8Array[];
+  /**
+   * draft-22 §3.4: FILL_PARAMETERS. The publisher opens another fill fetch stream
+   * whose FETCH_HEADER carries this REQUEST_UPDATE's Request ID. Draft 22 only.
+   */
+  fill?: FillOptions;
 }
 
 /**
  * Options for creating a fetch.
  */
-export interface FetchOptions {
+export interface FetchOptions extends AuthorizationOptions {
   // Fetch Locations are vi64 (full uint64) on draft-18, so `bigint`. The
   // draft-14/16 FETCH encoder still range-checks them against the QUIC-varint
   // range on encode (a value above 2^62-1 throws there).
@@ -361,7 +529,9 @@ export interface FetchOptions {
  * all three from the referenced subscription, computing a range contiguous
  * with (and never overlapping) the subscription's delivery.
  */
-export interface JoiningFetchOptions {
+export interface JoiningFetchOptions extends AuthorizationOptions {
+  /** d14 §9.16 / d16 §9.2.2.3 / d18 §10.2.7: 0-255, lower is higher priority. Omitted defaults to 128. */
+  subscriberPriority?: Varint;
   /** 'relative' = Fetch Type 0x2, 'absolute' = 0x3. */
   joiningFetchType: 'relative' | 'absolute';
   /** Request ID of OUR outbound SUBSCRIBE to join (NOT a track alias). */
@@ -382,10 +552,21 @@ export interface JoiningFetchOptions {
  * are vi64 (full uint64) on draft-18, so `bigint`.
  */
 export interface FetchAcceptOptions {
-  /** 1 if the End Location is the final Object in the Track, else 0. */
+  /**
+   * 1 if the End Location is the final Object in the Track, else 0. Draft 23
+   * has no such field: send an End of Track marker on the data stream instead
+   * (`sendFetchEndMarker`, §11.4.2.2).
+   */
   endOfTrack?: number;
-  /** End of the range covered by the FETCH response. */
+  /** End of the range covered by the FETCH response. Draft 23 has no such field. */
   endLocation?: { group: bigint; object: bigint };
+  /**
+   * draft-23 §3.2: the track's Largest Object, inclusive. Sent as LARGEST_OBJECT
+   * when it falls inside the requested range, where the response then ends;
+   * draft 23 requires it there. Must not precede the FETCH start. Ignored before
+   * draft 23.
+   */
+  largestObject?: { group: bigint; object: bigint };
   /** Response parameters. */
   parameters?: Parameters;
   /** draft-18 Track Properties (§2.5) on the FETCH_OK; non-empty on draft-14/16 throws. */
@@ -408,6 +589,8 @@ export interface TrackSubscriptionState {
   /** Mutable: a §10.9.2 prefix update replaces it on REQUEST_OK. */
   trackNamespacePrefix: Uint8Array[];
   state: 'pending' | 'active' | 'terminated';
+  /** draft-22 Forward State for future matching subscriptions. */
+  forward: ForwardStateValue;
   /** Tracks the publisher reported it cannot serve, via PUBLISH_BLOCKED. */
   readonly blockedTracks: Array<{ trackNamespaceSuffix: Uint8Array[]; trackName: Uint8Array }>;
 }
@@ -441,6 +624,18 @@ export interface RequestResult {
 }
 
 /**
+ * The last Location a FETCH requested, inclusive. A FETCH's End Object is
+ * carried as End Object + 1, and 0 selects the whole End Group. `undefined`
+ * when the request has no range (a Joining FETCH).
+ */
+function requestedFetchEnd(fetch: FetchStateMachine): { group: bigint; object: bigint } | undefined {
+  if (fetch.endGroup === undefined) return undefined;
+  const end = fetch.endObject ?? 0n;
+  return { group: fetch.endGroup, object: end === 0n ? MAX_VI64 : end - 1n };
+}
+
+
+/**
  * MOQT Session state machine.
  *
  * Manages the full lifecycle of a MOQT session from setup to close.
@@ -456,6 +651,159 @@ export class Session {
   private readonly _profile: ProtocolProfile;
   private readonly requestIdAllocator: RequestIdAllocator;
   private readonly trackAliases = new TrackAliasManager();
+
+  private readonly requests = new RequestCounters();
+  private readonly sent = new SendCounters();
+  private fetchObjectsSent = 0;
+  private fetchPayloadBytesSent = 0;
+  private readonly received = new ReceiveCounters();
+  private readonly endedSubscriptions: SubscriptionReceiveStats[] = [];
+  private readonly endedPublications: { sub: SubscriptionStateMachine; endedBy: SubscriptionEndedBy; refusal: Pick<PublicationSendStats, 'errorCode' | 'errorReason'> | undefined }[] = [];
+  private readonly retainedSubscriptions = new WeakSet<SubscriptionStateMachine>();
+
+  /** @internal Detached on-demand values for the binding's experimental snapshot. */
+  getReceiveStats(): Omit<SessionReceiveStats, 'close'> {
+    return {
+      requests: this.requests.snapshot(),
+      totals: this.received.snapshot(),
+      subscriptions: this._state === SessionState.CLOSED ? [] :
+        [...this.subscriptions.values(), ...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
+          .filter(sub => this.isReceiveSubscription(sub)).map(sub => this.subscriptionReceiveStats(sub, null)),
+      endedSubscriptions: structuredClone(this.endedSubscriptions),
+    };
+  }
+
+  /** @internal Detached send values; no folding, and no eviction on read. */
+  getSendStats(): Pick<SessionStats, 'sendTotals' | 'publications' | 'endedPublications'> {
+    const datagrams = isRequestStreamDraft(this._draftVersion);
+    return { sendTotals: { ...this.sent.snapshot(datagrams), ...(datagrams ? { fetchObjectsSent: this.fetchObjectsSent, fetchPayloadBytesSent: this.fetchPayloadBytesSent } : {}) },
+      publications: this._state === SessionState.CLOSED ? [] :
+        [...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
+          .filter(sub => !sub.isTerminated && (this.outgoingPublishes.get(sub.requestId) === sub
+            || (!sub.isPublishInitiated && !sub.isPending)))
+          .map(sub => this.publicationSendStats(sub, null)),
+      endedPublications: this.endedPublications.map(({ sub, endedBy, refusal }) => ({ ...this.publicationSendStats(sub, endedBy), ...refusal })),
+    };
+  }
+
+  /** @internal Resolve a served subscription without reviving an ended publication. */
+  publicationSendOwner(requestId: bigint): SubscriptionStateMachine | undefined {
+    const incoming = this.getIncomingSubscription(requestId);
+    return (incoming?.isPublishInitiated ? undefined : incoming) ?? this.getOutgoingPublish(requestId)
+      ?? this.endedPublications.find(entry => entry.sub.requestId === requestId)?.sub;
+  }
+
+  /** @internal Object refusal, including a retained publication after termination. */
+  recordObjectRefused(owner: SubscriptionStateMachine | bigint | undefined, reason: keyof SendCounters['objectsRefusedByReason']): void {
+    const sub = typeof owner === 'bigint' ? this.publicationSendOwner(owner) : owner;
+    sub?.sent.refuse(reason);
+    this.sent.refuse(reason);
+  }
+
+  /** @internal Fulfilled FETCH/fill Object writes belong only to the session. */
+  recordFetchObjectSent(bytes: number): void {
+    this.fetchObjectsSent++;
+    this.fetchPayloadBytesSent += bytes;
+  }
+
+  /** @internal Count fulfilled writes against the captured owner, even if it has since ended. */
+  recordObjectSent(owner: SubscriptionStateMachine, bytes: number, atMs: number, datagram = false): void {
+    owner.sent.object(bytes, atMs);
+    this.sent.object(bytes, atMs);
+    if (datagram) { owner.sent.datagramsSent++; this.sent.datagramsSent++; }
+  }
+
+  /** @internal Successful subgroup header or FIN, independent of PUBLISH_DONE streamCount. */
+  recordSubgroupSent(owner: SubscriptionStateMachine, closed: boolean): void {
+    const key = closed ? 'subgroupStreamsClosed' : 'subgroupStreamsOpened';
+    owner.sent[key]++;
+    this.sent[key]++;
+  }
+
+  /** @internal Proven subgroup reset against its captured publication owner. */
+  recordSubgroupResetSent(owner: SubscriptionStateMachine, code: number): void {
+    owner.sent.reset(code);
+    this.sent.reset(code);
+  }
+
+  /** @internal A peer update crossed our terminal response and is discarded by the binding. */
+  recordDiscardedRequestUpdate(requestId: bigint, existingRequestId: bigint): void {
+    this.requests.message({ type: 'REQUEST_UPDATE', requestId, existingRequestId, parameters: new Map() }, 'received', this._draftVersion);
+    this.requests.end('received', requestId);
+  }
+
+  private subscriptionReceiveStats(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy | null): SubscriptionReceiveStats {
+    return { ...sub.receiveStats, requestId: sub.requestId, trackAlias: sub.trackAlias,
+      trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
+      endedBy, errorCode: sub.errorCode, terminationCode: sub.terminationCode, errorReason: sub.errorReason };
+  }
+
+  private publicationSendStats(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy | null): PublicationSendStats {
+    return { ...sub.sent.snapshot(isRequestStreamDraft(this._draftVersion)), requestId: sub.requestId, trackAlias: sub.trackAlias,
+      trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
+      ...(endedBy === null ? { state: sub.state, forwardState: sub.forwardState,
+        ...(sub.currentPriority !== undefined && !(sub.isPublishInitiated && sub.isPending && !isDraft22(this._draftVersion))
+          ? { subscriberPriority: sub.currentPriority } : {}) } : {}),
+      initiatedBy: sub.isPublishInitiated ? 'publish' : 'subscribe', endedBy,
+      errorCode: sub.errorCode, terminationCode: sub.terminationCode, errorReason: sub.errorReason };
+  }
+
+  private retainSubscription(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy, refusal?: Pick<PublicationSendStats, 'errorCode' | 'errorReason'>): void {
+    if (this.retainedSubscriptions.has(sub)) return;
+    endedBy = sub.terminationCause === 'publisher-unsubscribed' ? 'unsubscribed' : sub.terminationCause ?? endedBy;
+    this.retainedSubscriptions.add(sub);
+    if (!this.isReceiveSubscription(sub)) {
+      this.endedPublications.push({ sub, endedBy, refusal });
+      if (this.endedPublications.length > 32) this.endedPublications.shift();
+      return;
+    }
+    sub.endReceiveStats();
+    this.endedSubscriptions.push(this.subscriptionReceiveStats(sub, endedBy));
+    // Recent churn remains inspectable without retaining an unbounded session history.
+    if (this.endedSubscriptions.length > 32) this.endedSubscriptions.shift();
+  }
+
+  private removeSubscription(map: Map<bigint, SubscriptionStateMachine>, id: bigint, endedBy: SubscriptionEndedBy, refusal?: Pick<PublicationSendStats, 'errorCode' | 'errorReason'>): void {
+    const sub = map.get(id);
+    if (sub) this.retainSubscription(sub, endedBy, refusal);
+    map.delete(id);
+  }
+
+  private isReceiveSubscription(sub: SubscriptionStateMachine): boolean {
+    return this.subscriptions.get(sub.requestId) === sub
+      || (sub.isPublishInitiated && this.incomingSubscriptions.get(sub.requestId) === sub);
+  }
+
+  private retainClosedSubscriptions(): void {
+    for (const map of [this.subscriptions, this.incomingSubscriptions, this.outgoingPublishes]) {
+      for (const sub of map.values()) this.retainSubscription(sub, 'session-closed');
+    }
+  }
+
+  /** @internal Binding cache invalidation; tokens change only for the affected alias. */
+  get receiveOwnerGeneration(): number { return this.trackAliases.generation; }
+  /** @internal Opaque token; no mutable ownership state is exposed. */
+  receiveOwnerToken(alias: bigint): number | undefined { return this.trackAliases.ownerToken(alias); }
+  /** @internal Count every decoded object once, including standalone/joining FETCH and fill objects. */
+  recordObjectReceived(bytes: number, atMs: number): void {
+    if (this._state !== SessionState.CLOSED) this.received.object(bytes, atMs);
+  }
+  /** @internal FETCH and fill objects contribute only to session totals. */
+  recordFetchedObjectReceived(bytes: number, atMs: number): void {
+    if (this._state !== SessionState.CLOSED) this.received.object(bytes, atMs);
+  }
+  /** @internal One peer-reset subgroup stream per session and each current owner. */
+  recordSubgroupReset(owners: readonly SubscriptionStateMachine[], code: number): void {
+    if (this._state === SessionState.CLOSED) return;
+    this.received.reset(code);
+    for (const owner of owners) {
+      if (this.ownsReceiveCounters(owner)) owner.recordSubgroupReset(code);
+    }
+  }
+  private ownsReceiveCounters(owner: SubscriptionStateMachine): boolean {
+    return !owner.isTerminated && (this.subscriptions.get(owner.requestId) === owner
+      || this.incomingSubscriptions.get(owner.requestId) === owner);
+  }
 
   /** Outgoing subscriptions (as subscriber). */
   private readonly subscriptions = new Map<bigint, SubscriptionStateMachine>();
@@ -555,6 +903,8 @@ export class Session {
     // means the update did not carry that parameter (leave the current value).
     objectDeliveryTimeoutMs?: number;
     subgroupDeliveryTimeoutMs?: number;
+    subscriptionFilter?: Uint8Array;
+    subscriberPriority?: Varint;
   }>();
 
   /**
@@ -609,7 +959,12 @@ export class Session {
    * OUTBOUND, subscriber side) AND from {@link incomingNamespaceSubscriptions}
    * (SUBSCRIBE_NAMESPACE) so prefix-overlap checks never cross request types.
    */
-  private readonly incomingTrackSubscriptions = new Map<bigint, { trackNamespacePrefix: Uint8Array[]; state: 'pending' | 'active' }>();
+  private readonly incomingTrackSubscriptions = new Map<bigint, {
+    trackNamespacePrefix: Uint8Array[];
+    state: 'pending' | 'active';
+    forward: ForwardStateValue;
+    parameters: Parameters;
+  }>();
 
   /**
    * Auth token alias cache for tokens the peer registers with us.
@@ -635,11 +990,21 @@ export class Session {
   private _state: SessionStateValue = SessionState.IDLE;
   private _newSessionUri: string | undefined;
   private _peerMaxRequestId: Varint = varint(0n);
+  private _ownMaxRequestUpdates = 0n;
+  private _peerMaxRequestUpdates = 0n;
+  /** draft-22 fills still expected: fill Request ID → subscription Request ID. */
+  private readonly fillRequests = new Map<bigint, {
+    subscriptionId: bigint;
+    subscription: SubscriptionStateMachine;
+    filter: SubscriptionFilter | undefined;
+    groupOrder?: GroupOrder;
+    ready: boolean;
+  }>();
   private _goawayReceived: boolean = false;
 
   constructor(
     private readonly _role: EndpointRoleValue,
-    private readonly _draftVersion: DraftVersion = 16,
+    private readonly _draftVersion: DraftVersion = DEFAULT_DRAFT_VERSION,
     /**
      * Session-level policy. `webtransport: true` enables the §10.3.1.1/§10.3.1.2
      * rule that PATH/AUTHORITY MUST NOT appear in SETUP over WebTransport (the WT
@@ -688,6 +1053,77 @@ export class Session {
     return this._peerMaxAuthTokenCacheSize;
   }
 
+  /** draft-22 §9.1.7: the MAX_REQUEST_UPDATES we advertised (0 = no limit). */
+  get ownMaxRequestUpdates(): bigint {
+    return this._ownMaxRequestUpdates;
+  }
+
+  /** draft-22 §9.1.7: the peer's MAX_REQUEST_UPDATES (0 = no limit). */
+  get peerMaxRequestUpdates(): bigint {
+    return this._peerMaxRequestUpdates;
+  }
+
+  private registerFillRequest(requestId: bigint, sub: SubscriptionStateMachine, options: FillOptions, filter?: SubscriptionFilter): void {
+    const groupOrder = options.groupOrder ?? sub.requestedGroupOrder;
+    this.fillRequests.set(requestId, {
+      subscriptionId: sub.requestId, subscription: sub, ready: false,
+      filter: options.filter ?? filter,
+      ...(groupOrder === undefined ? {} : { groupOrder }),
+    });
+    sub.fillRequested = true;
+  }
+
+  private settleFillRequest(requestId: bigint, parameters: Parameters): void {
+    const fill = this.fillRequests.get(requestId);
+    if (!fill) return;
+    const filter = fill.filter ?? (fill.subscription.currentFilter === undefined
+      ? undefined : decodeSubscriptionFilter(fill.subscription.currentFilter, 22));
+    if (fill.subscription.forwardState !== ForwardState.ACTIVE
+        || resolveFillWindow(filter, this.extractLargestObjectParam(parameters) ?? undefined) === null) {
+      this.cancelFillRequest(requestId);
+      return;
+    }
+    fill.ready = true;
+  }
+
+  /** The subscription a fill with this Request ID (a SUBSCRIBE's or a REQUEST_UPDATE's) belongs to, while one is expected. */
+  fillSubscriptionFor(requestId: bigint): SubscriptionStateMachine | undefined {
+    // A clean terminal response can overtake its fill data. The I/O owner
+    // releases this context after consuming or explicitly cancelling the fill.
+    return this.fillRequests.get(requestId)?.subscription;
+  }
+
+  /** Effective order for one fill, including its per-message override. */
+  fillGroupOrderFor(requestId: bigint): GroupOrder | undefined {
+    const fill = this.fillRequests.get(requestId);
+    return fill === undefined ? undefined : fill.groupOrder ?? this.fillSubscriptionFor(requestId)?.groupOrder;
+  }
+
+  isFillResponsePending(requestId: bigint): boolean {
+    return this.fillRequests.get(requestId)?.ready === false;
+  }
+
+  /** Accept the fill stream for `requestId`: it stops being expected. */
+  takeFill(requestId: bigint): SubscriptionStateMachine | undefined {
+    const sub = this.fillSubscriptionFor(requestId);
+    this.cancelFillRequest(requestId);
+    return sub;
+  }
+
+  /** Stop expecting the fill for `requestId`; true when one was expected. */
+  cancelFillRequest(requestId: bigint): boolean {
+    const fill = this.fillRequests.get(requestId);
+    if (fill === undefined) return false;
+    this.fillRequests.delete(requestId);
+    fill.subscription.fillRequested = this.expectedFillsOf(fill.subscriptionId).length > 0;
+    return true;
+  }
+
+  /** Request IDs of the fills still expected for subscription `subscriptionId`. */
+  expectedFillsOf(subscriptionId: bigint): bigint[] {
+    return [...this.fillRequests].filter(([, fill]) => fill.subscriptionId === subscriptionId).map(([id]) => id);
+  }
+
   // ─── Setup Handshake ──────────────────────────────────────────────────
 
   /**
@@ -697,9 +1133,10 @@ export class Session {
   initiateSetup(options: SetupOptions = {}): SessionOutboundAction[] {
     this.assertState(SessionState.IDLE, 'initiateSetup');
 
-    if (this._draftVersion === 18) {
+    if (isRequestStreamDraft(this._draftVersion)) {
       // draft-18: send the unified SETUP (no MAX_REQUEST_ID — QUIC stream limits).
       const setup = this.setupGate.createSetup18(options);
+      if (isDraft22(this._draftVersion)) this._ownMaxRequestUpdates = options.maxRequestUpdates ?? 0n;
       if (options.maxAuthTokenCacheSize !== undefined) {
         this._ownMaxAuthTokenCacheSize = Number(options.maxAuthTokenCacheSize);
       }
@@ -735,8 +1172,9 @@ export class Session {
       throw new SessionError('Only server can call completeSetup', 'INVALID_STATE');
     }
 
-    if (this._draftVersion === 18) {
+    if (isRequestStreamDraft(this._draftVersion)) {
       const setup = this.setupGate.createSetup18(options);
+      if (isDraft22(this._draftVersion)) this._ownMaxRequestUpdates = options.maxRequestUpdates ?? 0n;
       if (options.maxAuthTokenCacheSize !== undefined) {
         this._ownMaxAuthTokenCacheSize = Number(options.maxAuthTokenCacheSize);
       }
@@ -788,8 +1226,15 @@ export class Session {
     // (Setup parameters are handled separately in handleSetupMessage)
     const paramError = this.validateControlMessageParams(msg);
     if (paramError) {
+      if (msg.type === 'SUBSCRIBE' || msg.type === 'FETCH' || msg.type === 'PUBLISH' || msg.type === 'TRACK_STATUS'
+        || msg.type === 'PUBLISH_NAMESPACE' || msg.type === 'SUBSCRIBE_NAMESPACE' || msg.type === 'SUBSCRIBE_TRACKS'
+        || msg.type === 'REQUEST_UPDATE') this.requests.message(msg, 'received', this._draftVersion);
       return this.closeWithError(paramError.error, paramError.reason);
     }
+
+    const cancelledKind = msg.type === 'REQUEST_ERROR' ? this.recentlyCancelled.get(msg.requestId)?.kind : undefined;
+    this.requests.message(msg, 'received', this._draftVersion,
+      cancelledKind === 'subscribe' ? 'SUBSCRIBE' : cancelledKind === 'fetch' ? 'FETCH' : undefined);
 
     // Dispatch based on message type.
     // §9: Invalid peer behavior (e.g., duplicate SUBSCRIBE_OK, PUBLISH_DONE
@@ -816,6 +1261,8 @@ export class Session {
           return this.handleInboundPublishOk(msg as PublishOk);
         case 'PUBLISH_DONE':
           return this.handlePublishDone(msg);
+        case 'PUBLISH_STATE_NOTIFY':
+          return this.handlePublishStateNotify(msg);
         case 'UNSUBSCRIBE':
           return this.handleUnsubscribe(msg);
         case 'SUBSCRIBE':
@@ -836,14 +1283,18 @@ export class Session {
           // draft-18 only: inbound SUBSCRIBE_NAMESPACE is a publisher-side
           // continuing request stream (§10.18). For draft-14/16 it is not handled
           // as an inbound message — fall through to the unsupported-type path.
-          if (this._draftVersion === 18) {
+          if (isRequestStreamDraft(this._draftVersion)) {
             return this.handleIncomingSubscribeNamespace(msg as SubscribeNamespace);
+          }
+          if (this._draftVersion === 16) {
+            return this.closeWithError(SessionErrorCode.PROTOCOL_VIOLATION,
+              'SUBSCRIBE_NAMESPACE must begin its own bidirectional stream (3.3 / 6.1)');
           }
           return this.handleUnsupportedControlMessage(msg);
         case 'SUBSCRIBE_TRACKS':
           // draft-18 only: inbound SUBSCRIBE_TRACKS is a publisher-side continuing
           // request stream (§10.19). It has no draft-14/16 inbound form.
-          if (this._draftVersion === 18) {
+          if (isRequestStreamDraft(this._draftVersion)) {
             return this.handleIncomingSubscribeTracks(msg as SubscribeTracks);
           }
           return this.handleUnsupportedControlMessage(msg);
@@ -978,6 +1429,7 @@ export class Session {
         // draft-18 unified SETUP (role-neutral wire; this side interprets it).
         const result = this.setupGate.handleSetup18(msg as Setup);
         this._peerMaxRequestId = result.peerMaxRequestId; // 0 — draft-18 has no credit
+        this._peerMaxRequestUpdates = result.peerMaxRequestUpdates ?? 0n;
         // No MAX_REQUEST_ID in draft-18: do NOT update the request-id allocator credit.
         if (result.peerMaxAuthTokenCacheSize !== undefined) {
           this._peerMaxAuthTokenCacheSize = result.peerMaxAuthTokenCacheSize;
@@ -1127,7 +1579,7 @@ export class Session {
 
     // draft-18 Token internals (Alias Type / Token Alias / Token Type) are vi64
     // (full uint64); draft-14/16 use QUIC varint. Pick the wire parser by version.
-    const parseToken = this._draftVersion === 18 ? parseAuthorizationToken18 : parseAuthorizationToken;
+    const parseToken = isRequestStreamDraft(this._draftVersion) ? parseAuthorizationToken18 : parseAuthorizationToken;
 
     for (const rawValue of values) {
       if (!(rawValue instanceof Uint8Array)) continue;
@@ -1190,27 +1642,28 @@ export class Session {
    * A GOAWAY arriving on a request stream is handled separately by the topology.
    */
   private handleGoaway(msg: Goaway): SessionOutboundAction[] {
-    // §9.4 / §10.4: at most one GOAWAY on the control stream.
+    // Draft 23 §9.2 assigns UNEXPECTED_MESSAGE to duplicate GOAWAY.
     if (this._goawayReceived) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        isDraft23(this._draftVersion) ? SessionErrorCode.UNEXPECTED_MESSAGE : SessionErrorCode.PROTOCOL_VIOLATION,
         'Received multiple GOAWAY messages on the control stream',
       );
     }
 
-    // §9.4 / §10.4: a server MUST close if it receives a non-empty New Session URI
+    // Draft 23 §9.2 assigns ROLE_VIOLATION to a server receiving a non-empty URI
     // (clients cannot instruct servers to initiate connections).
     if (this._role === EndpointRole.SERVER && msg.newSessionUri.length > 0) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        isDraft23(this._draftVersion) ? SessionErrorCode.ROLE_VIOLATION : SessionErrorCode.PROTOCOL_VIOLATION,
         'Server received GOAWAY with non-empty New Session URI',
       );
     }
 
     // draft-18 §10.4: a control-stream GOAWAY MUST carry the Request ID, and its
     // parity MUST match the receiver's own request-id parity (the GOAWAY refers
-    // to the smallest of OUR requests the peer may not have processed).
-    if (this._draftVersion === 18) {
+    // to the smallest of OUR requests the peer may not have processed). Draft 22
+    // (§9.2) dropped the Request ID.
+    if (isRequestStreamDraft(this._draftVersion) && !isDraft22(this._draftVersion)) {
       if (msg.requestId === undefined) {
         return this.closeWithError(
           SessionErrorCode.PROTOCOL_VIOLATION,
@@ -1283,6 +1736,9 @@ export class Session {
     try {
       this.requestIdAllocator.validateIncoming(requestId);
     } catch (e) {
+      if (e instanceof RequestIdTrackingLimitError) {
+        return { error: this.closeWithError(SessionErrorCode.INTERNAL_ERROR, e.message) };
+      }
       if (e instanceof RequestIdError) {
         const errorCode = e.code === 'TOO_MANY_REQUESTS'
           ? SessionErrorCode.TOO_MANY_REQUESTS
@@ -1301,6 +1757,7 @@ export class Session {
     if (this.requestIdAllocator.getOurMaxRequestId() === 0n) return [];
 
     const newMax = this.requestIdAllocator.nextReplenishValue();
+    if (newMax <= this.requestIdAllocator.getOurMaxRequestId()) return [];
     this.requestIdAllocator.commitReplenish();
 
     return [{
@@ -1314,6 +1771,10 @@ export class Session {
 
   private handleSubscribeOk(msg: SubscribeOk): SessionOutboundAction[] {
     const sub = this.subscriptions.get(msg.requestId as bigint);
+    // Semantic cancellation revokes every owner before asynchronous I/O cleanup.
+    // Its retained pending shadow still admits the one legal crossed response.
+    if (isRequestStreamDraft(this._draftVersion) && sub?.isTerminated
+        && this.toleratesCrossedOk(msg.requestId as bigint, 'subscribe')) return [];
     if (!sub) {
       // §5.1: a SUBSCRIBE_OK crossing OUR cancellation of a PENDING SUBSCRIBE (we
       // unsubscribed / it was superseded) is a legal crossed message — tolerate it
@@ -1329,7 +1790,21 @@ export class Session {
       );
     }
 
+    const propertyFault = this.receivedTrackPropertyFault(msg.trackProperties ?? msg.trackExtensions);
+    if (propertyFault) return this.rejectMalformedTrackResponse(msg.requestId as bigint, propertyFault);
+
     sub.handleSubscribeOk(msg.trackAlias);
+    const head = this.extractLargestObjectParam(msg.parameters);
+    if (head) sub.updateLargestLocation(head.group, head.object);
+    this.settleFillRequest(msg.requestId as bigint, msg.parameters);
+    if (isDraft22(this._draftVersion)) {
+      const properties = msg.trackProperties ?? msg.trackExtensions;
+      if (properties instanceof Map) sub.publisherGroupOrder = properties.get(0x22n)?.[0] === 2n ? 'descending' : 'ascending';
+    }
+    sub.locationWindow = subscriptionWindow(
+      sub.currentFilter === undefined ? undefined : decodeSubscriptionFilter(sub.currentFilter, this._draftVersion),
+      this.extractLargestObjectParam(msg.parameters) ?? undefined, this._draftVersion,
+    );
 
     // Register track alias - §9.10/§10.1: duplicate alias must close connection
     const trackInfo = this.subscriptionTracks.get(msg.requestId as bigint);
@@ -1360,7 +1835,15 @@ export class Session {
     const pending = this.pendingUpdates.get(msg.requestId as bigint);
     if (pending) {
       this.pendingUpdates.delete(msg.requestId as bigint);
-      // Don't apply the update — it was rejected
+      // Don't apply the update — it was rejected, and it opens no fill.
+      this.fillRequests.delete(msg.requestId as bigint);
+      const fetch = this.fetches.get(pending.existingRequestId);
+      if (fetch && !fetch.isCompleted) {
+        fetch.sendFetchCancel();
+        this.requests.end('sent', pending.existingRequestId);
+        this.fetches.delete(pending.existingRequestId);
+        return [{ type: 'cancel_request', requestId: pending.existingRequestId, reason: 'FETCH update refused', fetchDataError: true }];
+      }
       return [];
     }
 
@@ -1375,11 +1858,12 @@ export class Session {
     const sub = this.subscriptions.get(msg.requestId as bigint);
     if (sub) {
       sub.handleRequestError(msg.errorCode, msg.errorReason);
+      for (const fillId of this.expectedFillsOf(sub.requestId)) this.cancelFillRequest(fillId);
       // §5.1: REQUEST_ERROR is terminal for the (pending) subscribe — RECLAIM the
       // full state (bounded). A second REQUEST_ERROR then takes the unknown-request
       // path below.
       if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-      this.subscriptions.delete(msg.requestId as bigint);
+      this.removeSubscription(this.subscriptions, msg.requestId as bigint, 'request-error');
       this.subscriptionTracks.delete(msg.requestId as bigint);
       return [];
     }
@@ -1418,7 +1902,7 @@ export class Session {
     // draft-18 §10.10: our outbound PUBLISH rejected — terminate only that publish.
     const outPubErr = this.outgoingPublishes.get(msg.requestId as bigint);
     if (outPubErr) {
-      this.outgoingPublishes.delete(msg.requestId as bigint);
+      this.removeSubscription(this.outgoingPublishes, msg.requestId as bigint, 'request-error', { errorCode: msg.errorCode, errorReason: msg.errorReason });
     this.incomingJoiningLocations.delete(msg.requestId as bigint);
       return [];
     }
@@ -1455,13 +1939,15 @@ export class Session {
     // §10.6.2: a server never receives a relocation to another session.
     if (this._role === EndpointRole.SERVER && redirect.connectUri.length > 0) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        isDraft23(this._draftVersion) ? SessionErrorCode.ROLE_VIOLATION : SessionErrorCode.PROTOCOL_VIOLATION,
         'REQUEST_ERROR Redirect with a non-empty Connect URI received by a server endpoint (§10.6.2)',
       );
     }
 
+    // Draft 23 §9.4.2.1 includes SUBSCRIBE_TRACKS among namespace-scoped redirects.
+    const isTracks = isDraft23(this._draftVersion) && this.trackSubscriptions.has(rid);
     // Request types for which REDIRECT is explicitly NOT allowed.
-    if (this.pendingUpdates.has(rid) || this.trackSubscriptions.has(rid) || this.outgoingPublishes.has(rid)) {
+    if (this.pendingUpdates.has(rid) || (this.trackSubscriptions.has(rid) && !isTracks) || this.outgoingPublishes.has(rid)) {
       return this.closeWithError(
         SessionErrorCode.PROTOCOL_VIOLATION,
         `REQUEST_ERROR Redirect is not valid for this request type (request ${rid})`,
@@ -1471,16 +1957,16 @@ export class Session {
     const isPubNs = this.publishedNamespaces.has(rid);
     const isSubNs = this.namespaceSubscriptions.has(rid);
     const allowed = this.subscriptions.has(rid) || this.fetches.has(rid)
-      || this.pendingTrackStatuses.has(rid) || isPubNs || isSubNs;
+      || this.pendingTrackStatuses.has(rid) || isPubNs || isSubNs || isTracks;
     if (!allowed) {
       // Unknown request ID — let the normal dispatch close with INVALID_REQUEST_ID.
       return null;
     }
 
     // §10.6.2: a namespace-scoped request must not carry a replacement Track Name.
-    if ((isPubNs || isSubNs) && redirect.trackName.length > 0) {
+    if ((isPubNs || isSubNs || isTracks) && redirect.trackName.length > 0) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        isDraft23(this._draftVersion) ? SessionErrorCode.INVALID_FIELD : SessionErrorCode.PROTOCOL_VIOLATION,
         'REQUEST_ERROR Redirect for a namespace-scoped request must have an empty Track Name (§10.6.2)',
       );
     }
@@ -1490,6 +1976,8 @@ export class Session {
 
   private handleFetchOk(msg: FetchOk): SessionOutboundAction[] {
     const fetch = this.fetches.get(msg.requestId as bigint);
+    if (isRequestStreamDraft(this._draftVersion) && fetch?.isCompleted
+        && this.toleratesCrossedOk(msg.requestId as bigint, 'fetch')) return [];
     if (!fetch) {
       // A FETCH_OK crossing OUR FETCH_CANCEL of a PENDING fetch is a legal crossed
       // message — tolerate it and KEEP the shadow. A duplicate FETCH_OK (shadow
@@ -1503,6 +1991,9 @@ export class Session {
       );
     }
 
+    const propertyFault = this.receivedTrackPropertyFault(msg.trackProperties ?? msg.trackExtensions);
+    if (propertyFault) return this.rejectMalformedTrackResponse(msg.requestId as bigint, propertyFault);
+
     // §9.17: "If End Location is smaller than the Start Location in the
     // corresponding FETCH the receiver MUST close the session with a
     // PROTOCOL_VIOLATION."
@@ -1514,7 +2005,8 @@ export class Session {
 
       if (
         endGroup < startGroup ||
-        (endGroup === startGroup && endObject < startObject)
+        (endGroup === startGroup && endObject < startObject
+          && !(this._draftVersion <= 18 && endObject === 0n))
       ) {
         return this.closeWithError(
           SessionErrorCode.PROTOCOL_VIOLATION,
@@ -1526,10 +2018,13 @@ export class Session {
     // §5.2: a duplicate FETCH_OK for a live fetch is a violation → close.
     if (fetch.responseReceived) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        // draft-23 §12.2: a duplicate OK is UNEXPECTED_MESSAGE.
+        isDraft23(this._draftVersion) ? SessionErrorCode.UNEXPECTED_MESSAGE : SessionErrorCode.PROTOCOL_VIOLATION,
         `Duplicate FETCH_OK for request ${msg.requestId}`,
       );
     }
+    const refusedData = this.prepareFetchDataResponse(msg);
+    if (refusedData) return refusedData;
     fetch.handleFetchOk();
     // §10.13: FETCH_OK may arrive AFTER the data stream already ended. Reclaim only
     // once BOTH are done; if the data has NOT finished, keep the fetch (a later
@@ -1538,26 +2033,145 @@ export class Session {
     return [];
   }
 
+  /** DATA admission is request state, separate from the context-free wire codec. */
+  admitFetchData(requestId: bigint, group: bigint, object: bigint): { accepted: boolean; actions: SessionOutboundAction[] } {
+    const fetch = this.fetches.get(requestId);
+    if (!fetch || fetch.isCompleted) return { accepted: false, actions: [] };
+    const reason = fetch.admitData(group, object);
+    return reason ? { accepted: false, actions: this.refuseFetchData(requestId, reason) } : { accepted: true, actions: [] };
+  }
+
+  /** Preflight before semantic OK delivery; unknown/duplicate/invalid OKs keep their existing handlers. */
+  prepareFetchDataResponse(msg: FetchOk): SessionOutboundAction[] | undefined {
+    const fetch = this.fetches.get(msg.requestId);
+    const end = msg.endLocation;
+    if (!fetch || fetch.isCompleted || fetch.responseReceived || !end) return undefined;
+    if (this.validateControlMessageParams(msg)) return undefined;
+    if (fetch.startGroup !== undefined && (end.group < fetch.startGroup
+        || (end.group === fetch.startGroup && end.object < (fetch.startObject ?? 0n)
+          && !(this._draftVersion <= 18 && end.object === 0n)))) return undefined;
+    const inclusive = this._draftVersion >= 22 ? end
+      : { group: end.group, object: end.object === 0n ? MAX_VI64 : end.object - 1n };
+    const reason = fetch.acceptResponseEnd(inclusive);
+    if (!reason) return undefined;
+    const actions = this.refuseFetchData(msg.requestId, reason);
+    // This is the current response, not a future crossed OK awaiting consumption.
+    this.recentlyCancelled.delete(msg.requestId);
+    return actions;
+  }
+
+  private refuseFetchData(requestId: bigint, reason: string): SessionOutboundAction[] {
+    const finished = this.fetches.get(requestId)!.dataFinished;
+    const actions = this.fetchCancel(requestId);
+    actions.push({ type: 'cancel_request', requestId, reason, fetchDataError: true, fetchDataFinished: finished });
+    return actions;
+  }
+
   /**
-   * Terminate a pending OUTGOING subscription or fetch as a malformed track
-   * (§2.4.2) — e.g. a SUBSCRIBE_OK / FETCH_OK whose Track Properties carried a
-   * data-Object-only Property (wrong scope, not a wire-format error). This is NOT
-   * a session close: only the one request is reset (the I/O layer RESETs its
-   * stream). No-op for an unknown request ID.
-   *
-   * @see draft-ietf-moq-transport-18 §2.4.2
+   * Terminate the live subscriber-side SUBSCRIBE/PUBLISH and outgoing FETCH
+   * owners of one exact resolved Track on this session (18 §2.4.2; 22 §12.1).
+   * State is revoked synchronously; cancellation actions drive adapter cleanup.
+   * A local malformed Object can terminate a transferring FETCH after FETCH_OK.
+   * `corresponding = false` restricts the operation to its initiating request.
+   * Explicit identity also covers a malformed incoming PUBLISH or Track Status
+   * response before that request acquires subscription state. Unknown unresolved
+   * identities do not match unrelated owners. Draft14/16 retain their existing
+   * request-local behavior. This never declares group or playback completion.
    */
-  handleMalformedTrack(requestId: bigint): SessionOutboundAction[] {
-    const sub = this.subscriptions.get(requestId as bigint);
-    if (sub) {
-      if (!sub.isTerminated) sub.handleRequestError(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+  handleMalformedTrack(requestId: bigint, corresponding = true, track?: { namespace: Uint8Array[]; name: Uint8Array }): SessionOutboundAction[] {
+    if (!isRequestStreamDraft(this._draftVersion)) {
+      const sub = this.subscriptions.get(requestId as bigint);
+      if (sub) {
+        if (!sub.isTerminated) sub.handleRequestError(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+        return [];
+      }
+      const fetch = this.fetches.get(requestId as bigint);
+      if (fetch && !fetch.isCompleted) {
+        fetch.handleRequestError(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+      }
       return [];
     }
-    const fetch = this.fetches.get(requestId as bigint);
-    if (fetch && !fetch.isCompleted) {
-      fetch.handleRequestError(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+    const owners = this.getTrackRequestOwners(requestId, track).filter(owner => corresponding || owner.requestId === requestId);
+    const actions = owners.map<SessionOutboundAction>(owner => {
+      const sub = this.subscriptions.get(owner.requestId) ?? this.incomingSubscriptions.get(owner.requestId);
+      if (sub && !sub.isTerminated) {
+        if (!sub.isPublishInitiated) this.recordCancellation(owner.requestId, 'subscribe', !sub.isPending);
+        // Incoming PUBLISH reuses the publisher-side state-machine role for
+        // acceptance. Its local receiver cancellation uses that role's terminal.
+        if (sub.isPublishInitiated) sub.handleUnsubscribe();
+        else sub.handleRequestError(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+      }
+      const fetch = this.fetches.get(owner.requestId);
+      if (fetch && !fetch.isCompleted) {
+        if (!fetch.responseReceived) this.recordCancellation(owner.requestId, 'fetch', false);
+        fetch.handleMalformedTrack(RequestErrorCode.MALFORMED_TRACK, 'malformed track');
+      }
+      return { type: 'cancel_request', requestId: owner.requestId, reason: 'malformed track', malformedTrack: true };
+    });
+    // Resolve corresponding owners before removing the status request's identity.
+    if (this.pendingTrackStatuses.delete(requestId)) {
+      actions.push({ type: 'cancel_request', requestId, reason: 'malformed track', malformedTrack: true });
     }
-    return [];
+    return actions;
+  }
+
+  /** Snapshot the live subscriber/fetch owners of one exact Track on this session. */
+  getTrackRequestOwners(requestId: bigint, track?: { namespace: Uint8Array[]; name: Uint8Array }): Array<{ requestId: bigint; kind: 'subscribe' | 'publish' | 'fetch'; trackAlias?: bigint }> {
+    const trigger = this.subscriptions.get(requestId) ?? this.incomingSubscriptions.get(requestId);
+    const identity = track ?? this.pendingTrackStatuses.get(requestId);
+    const key = trigger?.trackKey ?? this.fetches.get(requestId)?.trackKey
+      ?? (identity === undefined ? undefined : [...identity.namespace, identity.name].map(bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')).join('/'));
+    const owners: Array<{ requestId: bigint; kind: 'subscribe' | 'publish' | 'fetch'; trackAlias?: bigint }> = [];
+    for (const sub of [...this.subscriptions.values(), ...this.incomingSubscriptions.values()]) {
+      if ((sub.isPublisher && !sub.isPublishInitiated) || sub.isTerminated
+          || (key === undefined ? sub.requestId !== requestId : sub.trackKey !== key)) continue;
+      owners.push({ requestId: sub.requestId, kind: sub.isPublishInitiated ? 'publish' : 'subscribe',
+        ...(sub.trackAlias === undefined ? {} : { trackAlias: sub.trackAlias }) });
+    }
+    for (const fetch of this.fetches.values()) {
+      if (fetch.isCompleted || (key === undefined ? fetch.requestId !== requestId : fetch.trackKey !== key)) continue;
+      owners.push({ requestId: fetch.requestId, kind: 'fetch' });
+    }
+    return owners;
+  }
+
+  private receivedTrackPropertyFault(props: TrackProperties | undefined): string | null {
+    return isRequestStreamDraft(this._draftVersion) && props !== undefined
+      ? supportedPropertyFault(props, 'track', this._draftVersion) : null;
+  }
+
+  private rejectMalformedTrackResponse(requestId: bigint, reason: string): SessionOutboundAction[] {
+    return this.handleMalformedTrack(requestId).map(action => action.type === 'cancel_request' ? { ...action, reason } : action);
+  }
+
+  /**
+   * draft-23 §9.3: a FETCH is answered with REQUEST_OK. If `msg` answers one of
+   * our pending FETCHes, return it as the FETCH_OK the rest of the stack handles:
+   * the End Location is LARGEST_OBJECT when the publisher sent it (Largest Object
+   * fell inside the range, §3.2), else the requested End Location. End Of Track
+   * is not known until an End of Track marker arrives on the data stream.
+   * A REQUEST_OK for a FETCH we cancelled is still its FETCH_OK, so the crossed
+   * response is tolerated as on earlier drafts. Returns `undefined` for any
+   * other REQUEST_OK, and before draft 23. {@link handleControlMessage} applies
+   * this itself; the I/O layer calls it to surface the FETCH_OK.
+   */
+  fetchOkFromRequestOk(requestId: bigint, msg: RequestOk): FetchOk | undefined {
+    if (!isDraft23(this._draftVersion)) return undefined;
+    const fetch = this.fetches.get(requestId);
+    if (!fetch && this.recentlyCancelled.get(requestId)?.kind !== 'fetch') return undefined;
+    const largest = msg.parameters.get(MessageParam.LARGEST_OBJECT as bigint)?.[0];
+    const endLocation = isLocationValue(largest)
+      ? { group: largest.group, object: largest.object }
+      : (fetch && requestedFetchEnd(fetch)) ?? { group: 0n, object: 0n };
+    const trackProperties = msg.trackProperties ?? msg.trackExtensions;
+    return {
+      type: 'FETCH_OK',
+      requestId,
+      endOfTrack: 0,
+      endLocation,
+      parameters: msg.parameters,
+      ...(trackProperties ? { trackProperties } : {}),
+    };
   }
 
   /**
@@ -1578,6 +2192,9 @@ export class Session {
   }
 
   private handleRequestOk(msg: RequestOk): SessionOutboundAction[] {
+    // draft-23 §9.3: a REQUEST_OK answering a FETCH is its FETCH_OK.
+    const fetchOk = this.fetchOkFromRequestOk(msg.requestId as bigint, msg);
+    if (fetchOk) return this.handleFetchOk(fetchOk);
     // draft-18 Track Properties are CONTEXT-dependent on a REQUEST_OK: valid only
     // when it answers a TRACK_STATUS (TRACK_STATUS_OK). For every other REQUEST_OK
     // context (REQUEST_UPDATE / PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE /
@@ -1585,7 +2202,7 @@ export class Session {
     // them blind, so we enforce the request-stream context here.
     if (((msg.trackProperties ?? msg.trackExtensions)?.size ?? 0) > 0 && !this.pendingTrackStatuses.has(msg.requestId as bigint)) {
       return this.closeWithError(
-        SessionErrorCode.PROTOCOL_VIOLATION,
+        isDraft23(this._draftVersion) ? SessionErrorCode.INVALID_FIELD : SessionErrorCode.PROTOCOL_VIOLATION,
         `Track Properties are not valid on this REQUEST_OK (request ${msg.requestId})`,
       );
     }
@@ -1593,7 +2210,7 @@ export class Session {
     // draft-18 §10.2.1: validate the REQUEST_OK's Message Parameters against the
     // scope of the RESPONSE it stands in for, resolved from the request stream
     // (PUBLISH_OK / REQUEST_UPDATE_OK / TRACK_STATUS_OK / namespace responses).
-    if (this._draftVersion === 18 && (msg.parameters?.size ?? 0) > 0) {
+    if (isRequestStreamDraft(this._draftVersion) && (msg.parameters?.size ?? 0) > 0) {
       const context = this.d18RequestOkContext(msg.requestId as bigint);
       if (context) {
         const paramError = this.validateMessageParams(msg.parameters, context);
@@ -1606,10 +2223,33 @@ export class Session {
     const pending = this.pendingUpdates.get(msg.requestId as bigint);
     if (pending) {
       this.pendingUpdates.delete(msg.requestId as bigint);
+      const owner = this.subscriptions.get(pending.existingRequestId) ?? this.incomingSubscriptions.get(pending.existingRequestId);
+      const head = this.extractLargestObjectParam(msg.parameters);
+      if (head && owner && !owner.isTerminated) owner.updateLargestLocation(head.group, head.object);
+      if (pending.subscriberPriority !== undefined) {
+        const fetch = this.fetches.get(pending.existingRequestId);
+        if (fetch && !fetch.isCompleted) fetch.currentPriority = pending.subscriberPriority;
+        const sub = this.subscriptions.get(pending.existingRequestId) ?? this.incomingSubscriptions.get(pending.existingRequestId);
+        if (sub && !sub.isTerminated) sub.currentPriority = pending.subscriberPriority;
+      }
 
       // Apply the update to the subscription (outgoing or, for a draft-18
       // PUBLISH-initiated subscription, the incoming one).
+      if (pending.subscriptionFilter !== undefined) {
+        const sub = this.subscriptions.get(pending.existingRequestId) ?? this.incomingSubscriptions.get(pending.existingRequestId);
+        if (sub && sub.state !== SubscriptionState.TERMINATED) {
+          sub.currentFilter = pending.subscriptionFilter;
+          sub.locationWindow = subscriptionWindow(
+            decodeSubscriptionFilter(pending.subscriptionFilter, this._draftVersion),
+            this.extractLargestObjectParam(msg.parameters) ?? undefined, this._draftVersion,
+          );
+        }
+      }
       if (pending.forward !== undefined) {
+        if (pending.prefixTarget === 'tracks') {
+          const tracks = this.trackSubscriptions.get(pending.existingRequestId);
+          if (tracks?.state === 'active') tracks.forward = pending.forward;
+        }
         const sub = this.subscriptions.get(pending.existingRequestId)
           ?? this.incomingSubscriptions.get(pending.existingRequestId);
         if (sub) {
@@ -1624,6 +2264,9 @@ export class Session {
           // terminated: settle without applying.
         }
       }
+      // Earlier FIFO responses can change the inherited filter and Forward
+      // state. Decide whether this fill exists only after committing this ack.
+      this.settleFillRequest(msg.requestId as bigint, msg.parameters);
 
       // §8: COMMIT the staged delivery timeouts now that the update is confirmed
       // (never at send — see requestUpdate). Omitted parameters leave the current
@@ -1641,7 +2284,7 @@ export class Session {
       // Track Namespace Prefix on the outbound namespace/tracks subscription.
       if (pending.namespacePrefix && pending.prefixTarget) {
         if (pending.prefixTarget === 'namespace') {
-          this.namespaceSubscriptions.get(pending.existingRequestId)?.updatePrefix(pending.namespacePrefix);
+          this.namespaceSubscriptions.get(pending.existingRequestId)?.updatePrefix(pending.namespacePrefix, this._draftVersion);
         } else {
           const ts = this.trackSubscriptions.get(pending.existingRequestId);
           if (ts) ts.trackNamespacePrefix = pending.namespacePrefix;
@@ -1654,8 +2297,10 @@ export class Session {
     // §9.19: TRACK_STATUS response — REQUEST_OK with track status params
     const trackStatus = this.pendingTrackStatuses.get(msg.requestId as bigint);
     if (trackStatus) {
+      const fault = this.receivedTrackPropertyFault(msg.trackProperties ?? msg.trackExtensions);
+      const actions = fault ? this.rejectMalformedTrackResponse(msg.requestId as bigint, fault) : [];
       this.pendingTrackStatuses.delete(msg.requestId as bigint);
-      return [];
+      return actions;
     }
 
     // Draft-14: SUBSCRIBE_NAMESPACE_OK arrives as normalized REQUEST_OK
@@ -1697,14 +2342,24 @@ export class Session {
     );
   }
 
-  /** Apply a publish-acceptance's response parameters (PUBLISH_OK / d18
-   *  REQUEST_OK) to our outbound publish: FORWARD, SUBSCRIPTION_FILTER, and
-   *  delivery timeouts — the subscriber's choices govern this subscription. */
+  /**
+   * Apply a publish acceptance's parameters to our outbound publish. FORWARD
+   * defaults to 1 when omitted from PUBLISH_OK / d18 REQUEST_OK; filter and
+   * delivery-timeout parameters apply only when present.
+   */
   private applyPublishAcceptanceParams(sub: SubscriptionStateMachine, parameters: Parameters | undefined): void {
+    // Draft 22 PUBLISH_OK carries only EXPIRES; subscription parameters remain
+    // those sent in PUBLISH until an accepted REQUEST_UPDATE changes them.
+    if (isDraft22(this._draftVersion)) return;
+    sub.currentPriority = parameters?.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as Varint ?? varint(128n);
     const fwd = parameters?.get(MessageParam.FORWARD)?.[0];
-    if (typeof fwd === 'bigint') {
-      sub.updateForwardState(fwd === 0n ? ForwardState.PAUSED : ForwardState.ACTIVE);
-    }
+    // FORWARD omitted from an acceptance defaults to 1. Only omission from a
+    // REQUEST_UPDATE preserves the existing state (§9.2.2.8 / d18 §10.2.12).
+    sub.updateForwardState(
+      typeof fwd === 'bigint' && fwd === 0n
+        ? ForwardState.PAUSED
+        : ForwardState.ACTIVE,
+    );
     const filter = parameters?.get(MessageParam.SUBSCRIPTION_FILTER)?.[0];
     if (filter instanceof Uint8Array) {
       try { sub.setRemoteFilterType(decodeSubscriptionFilter(filter, this._draftVersion).type); }
@@ -1730,7 +2385,32 @@ export class Session {
     );
   }
 
+  /**
+   * draft-22 §9.10: the publisher reports, on a subscription's request stream,
+   * the Largest Object it has sent, its Forward State and the Location Filter in
+   * effect. The Largest Object advances the subscription's; the rest is the
+   * publisher's view and is surfaced to the application as the message itself.
+   * The topology accepts the message only on a SUBSCRIBE (or inbound PUBLISH)
+   * stream; one that crosses our own cancellation of the request is ignored.
+   */
+  private handlePublishStateNotify(msg: PublishStateNotify): SessionOutboundAction[] {
+    if (!isDraft22(this._draftVersion)) return this.handleUnsupportedControlMessage(msg);
+    const requestId = msg.requestId;
+    const incoming = requestId !== undefined ? this.incomingSubscriptions.get(requestId) : undefined;
+    const sub = requestId !== undefined
+      ? this.subscriptions.get(requestId) ?? (incoming?.isPublishInitiated ? incoming : undefined) : undefined;
+    if (sub === undefined) return [];
+    const largest = msg.parameters.get(MessageParam.LARGEST_OBJECT)?.[0];
+    if (largest !== undefined && typeof largest === 'object' && 'group' in largest) {
+      sub.updateLargestLocation(largest.group, largest.object);
+    }
+    return [];
+  }
+
   private handlePublishDone(msg: PublishDone): SessionOutboundAction[] {
+    if (this._draftVersion === 16 && this.incomingSubscriptions.get(msg.requestId)?.isPublishInitiated) {
+      return this.handleInboundPublishDone(msg.requestId);
+    }
     // §9.19: "The publisher does not send PUBLISH_DONE for this request"
     if (this.pendingTrackStatuses.has(msg.requestId as bigint)) {
       return this.closeWithError(
@@ -1761,7 +2441,7 @@ export class Session {
     // is handled by the ESTABLISHED-phase superseded record, not a retained SM).
     sub.handlePublishDone(msg.statusCode, msg.errorReason);
     if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-    this.subscriptions.delete(msg.requestId as bigint);
+    this.removeSubscription(this.subscriptions, msg.requestId as bigint, 'publish-done');
     this.subscriptionTracks.delete(msg.requestId as bigint);
     return [];
   }
@@ -1774,7 +2454,7 @@ export class Session {
     if (sub) {
       sub.handleUnsubscribe();
       if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-      this.incomingSubscriptions.delete(msg.requestId as bigint);
+      this.removeSubscription(this.incomingSubscriptions, msg.requestId as bigint, 'unsubscribed');
     this.incomingJoiningLocations.delete(msg.requestId as bigint);
       return [];
     }
@@ -1795,7 +2475,7 @@ export class Session {
    * behavior unchanged). An empty namespace is permitted (allowEmptyNamespace).
    */
   private validateFullName18(namespace: Uint8Array[], trackName: Uint8Array): SessionOutboundAction[] | null {
-    if (this._draftVersion !== 18) return null;
+    if (!isRequestStreamDraft(this._draftVersion)) return null;
     try {
       validateFullTrackName(namespace, trackName, { allowEmptyNamespace: true });
     } catch (e) {
@@ -1810,7 +2490,7 @@ export class Session {
   /** Draft-18 §2.4.1 defensive validation for a full Track Namespace (no track name,
    *  e.g. PUBLISH_NAMESPACE). Same contract as {@link validateFullName18}. */
   private validateNamespace18(namespace: Uint8Array[]): SessionOutboundAction[] | null {
-    if (this._draftVersion !== 18) return null;
+    if (!isRequestStreamDraft(this._draftVersion)) return null;
     try {
       validateTrackNamespace(namespace, { allowEmpty: true });
     } catch (e) {
@@ -1831,6 +2511,9 @@ export class Session {
     const validated = this.validateAndReplenish(msg.requestId);
     if (validated.error) return validated.error;
 
+    const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
+    if (filterError) return filterError;
+
     // §3.2: reserved `.`/`.session` namespace → REQUEST_ERROR DOES_NOT_EXIST.
     const reserved = this.rejectReservedNamespace(msg.trackNamespace, msg.requestId, validated.replenish);
     if (reserved) return reserved;
@@ -1843,12 +2526,13 @@ export class Session {
     );
 
     // §5.1: at most ONE subscription per Track per ROLE (drafts 16/18 only —
-    // draft-14 defines neither this rule nor DUPLICATE_SUBSCRIPTION 0x19). A peer
+    // draft-14 defines neither this rule nor DUPLICATE_SUBSCRIPTION 0x19, and
+    // draft 22 §3.1 allows concurrent subscriptions to one Track). A peer
     // SUBSCRIBE makes US the publisher; if we already hold a publisher-role
     // subscription for the same Full Track Name — an inbound SUBSCRIBE (incl. one
     // Pending) OR a LOCAL outbound PUBLISH — the REQUEST MUST fail with
     // DUPLICATE_SUBSCRIPTION. Request-level, not a session close.
-    if (this._draftVersion !== 14 && sub.trackKey !== undefined
+    if (this._draftVersion !== 14 && !isDraft22(this._draftVersion) && sub.trackKey !== undefined
         && (this.findLiveIncomingByTrack(sub.trackKey, /* publishInitiated */ false)
             || this.findLiveOutboundPublishByTrack(sub.trackKey))) {
       const errorMsg: RequestErrorMsg = {
@@ -1861,6 +2545,7 @@ export class Session {
       return [this.sendControl(errorMsg), ...(validated.replenish ?? [])];
     }
 
+    sub.currentPriority = msg.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as Varint ?? varint(128n);
     // §9.2.2.5: store the subscriber's filter type — the Joining Fetch gate
     // (§9.16.2) needs it. An omitted parameter = unfiltered (NOT Largest
     // Object). Malformed filter bytes were already rejected by the message
@@ -1869,6 +2554,7 @@ export class Session {
     const filterValues = msg.parameters.get(MessageParam.SUBSCRIPTION_FILTER);
     const filterBytes = filterValues?.[0];
     if (filterBytes instanceof Uint8Array) {
+      sub.currentFilter = filterBytes;
       try {
         sub.setRemoteFilterType(decodeSubscriptionFilter(filterBytes, this._draftVersion).type);
       } catch { /* malformed — leave unfiltered */ }
@@ -1881,8 +2567,19 @@ export class Session {
     if (typeof forwardVal === 'bigint') {
       sub.setInitialForwardState(forwardVal === 0n ? ForwardState.PAUSED : ForwardState.ACTIVE);
     }
+    const order = msg.parameters.get(MessageParam.GROUP_ORDER)?.[0];
+    if (order !== undefined) sub.requestedGroupOrder = order === 2n ? 'descending' : 'ascending';
 
+    // d18 §10.2.3, d22 §9.20.3, d23 §9.19.3: the subscriber's subgroup limit.
+    const subgroupTimeout = msg.parameters.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT)?.[0];
+    if (isRequestStreamDraft(this._draftVersion) && typeof subgroupTimeout === 'bigint') {
+      sub.requestedSubgroupDeliveryTimeoutMs = Number(subgroupTimeout);
+    }
     this.incomingSubscriptions.set(msg.requestId as bigint, sub);
+    if (sub.isPublishInitiated) {
+      const head = this.extractLargestObjectParam(msg.parameters);
+      if (head) sub.updateLargestLocation(head.group, head.object);
+    }
 
     return validated.replenish ?? [];
   }
@@ -1903,6 +2600,10 @@ export class Session {
     const validated = this.validateAndReplenish(msg.requestId);
     if (validated.error) return validated.error;
 
+    const propertyFault = this.receivedTrackPropertyFault(msg.trackProperties ?? msg.trackExtensions);
+    if (propertyFault) return [this.buildPublishReject(msg.requestId, RequestErrorCode.MALFORMED_TRACK, propertyFault),
+      ...this.handleMalformedTrack(msg.requestId, true, { namespace: msg.trackNamespace, name: msg.trackName }), ...(validated.replenish ?? [])];
+
     // Create the subscription state machine flagged as PUBLISH-initiated (this
     // also computes its track key). NOT stored / alias NOT registered until the
     // duplicate checks below pass.
@@ -1920,12 +2621,16 @@ export class Session {
     if (typeof publishForward === 'bigint') {
       sub.setInitialForwardState(publishForward === 0n ? ForwardState.PAUSED : ForwardState.ACTIVE);
     }
+    if (isDraft22(this._draftVersion)) {
+      this.initializePublishPolicy22(sub, msg.parameters, msg.trackProperties);
+    }
 
     // §5.1: an endpoint may hold at most ONE subscription per Track per ROLE
     // (drafts 16/18 only — draft-14 defines neither this rule nor
-    // DUPLICATE_SUBSCRIPTION 0x19). A PUBLISH makes US the subscriber. Checked
-    // BEFORE touching the alias registry.
-    if (this._draftVersion !== 14 && sub.trackKey !== undefined) {
+    // DUPLICATE_SUBSCRIPTION 0x19, and draft 22 §3.1 allows concurrent
+    // subscriptions). A PUBLISH makes US the subscriber. Checked BEFORE
+    // touching the alias registry.
+    if (this._draftVersion !== 14 && !isDraft22(this._draftVersion) && sub.trackKey !== undefined) {
       const outboundSub = this.findLiveOutboundSubscribeByTrack(sub.trackKey);
       // (a) A committed subscriber-role subscription — an earlier PUBLISH we
       //     accepted, or a local ESTABLISHED SUBSCRIBE — is a duplicate: reject.
@@ -1961,6 +2666,10 @@ export class Session {
     }
 
     this.incomingSubscriptions.set(msg.requestId as bigint, sub);
+    if (sub.isPublishInitiated) {
+      const head = this.extractLargestObjectParam(msg.parameters);
+      if (head) sub.updateLargestLocation(head.group, head.object);
+    }
 
     return validated.replenish ?? [];
   }
@@ -2003,6 +2712,37 @@ export class Session {
     return undefined;
   }
 
+  private assertPublisherAliasAvailable(alias: bigint, namespace: Uint8Array[], name: Uint8Array): void {
+    if (!isDraft22(this._draftVersion)) return;
+    for (const requests of [this.incomingSubscriptions, this.outgoingPublishes]) {
+      for (const sub of requests.values()) {
+        if (!sub.isPublisher || sub.isTerminated || sub.trackAlias !== alias) continue;
+        const sameTrack = sub.trackNamespace?.length === namespace.length
+          && prefixesOverlap(sub.trackNamespace, namespace)
+          && sub.trackName?.length === name.length
+          && sub.trackName.every((byte, index) => byte === name[index]);
+        if (!sameTrack) throw new SessionError(`Track alias ${alias} already belongs to a different track`, 'INVALID_STATE');
+      }
+    }
+  }
+
+  private initializePublishPolicy22(sub: SubscriptionStateMachine, parameters: Parameters, properties: TrackProperties | undefined): void {
+    // d22/d23 §9.8: PUBLISH parameters supply the initial subscriber-side value,
+    // including settings inherited from SUBSCRIBE_TRACKS (d23 §3.6.2).
+    const subgroupTimeout = parameters.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT)?.[0];
+    if (typeof subgroupTimeout === 'bigint') sub.requestedSubgroupDeliveryTimeoutMs = Number(subgroupTimeout);
+    sub.currentPriority = parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as Varint ?? varint(128n);
+    const filter = parameters.get(MessageParam.SUBSCRIPTION_FILTER)?.[0];
+    if (filter instanceof Uint8Array) sub.currentFilter = filter;
+    const order = parameters.get(MessageParam.GROUP_ORDER)?.[0];
+    if (order !== undefined) sub.requestedGroupOrder = order === 2n ? 'descending' : 'ascending';
+    sub.publisherGroupOrder = properties?.get(0x22n)?.[0] === 2n ? 'descending' : 'ascending';
+    sub.locationWindow = subscriptionWindow(
+      sub.currentFilter === undefined ? undefined : decodeSubscriptionFilter(sub.currentFilter, 22),
+      this.extractLargestObjectParam(parameters) ?? undefined,
+    );
+  }
+
   /**
    * §5.1: perform a STAGED cancellation of a local SUBSCRIBE superseded by an
    * inbound PUBLISH, at the moment we accept that PUBLISH (before PUBLISH_OK). No
@@ -2029,7 +2769,7 @@ export class Session {
       requestId: localReqId,
       reason: 'local SUBSCRIBE superseded by a peer PUBLISH for the same track (§5.1)',
     };
-    if (this._draftVersion === 18) return [cancel];
+    if (isRequestStreamDraft(this._draftVersion)) return [cancel];
     return [this.sendControl({ type: 'UNSUBSCRIBE', requestId: localReqId } as Unsubscribe), cancel];
   }
 
@@ -2042,13 +2782,15 @@ export class Session {
    */
   private terminateLocalSubscriberRequest(sub: SubscriptionStateMachine): void {
     const requestId = sub.requestId;
+    this.requests.end('sent', requestId);
+    for (const fillId of this.expectedFillsOf(requestId)) this.cancelFillRequest(fillId);
     // Capture the phase BEFORE superseding: if it was already ESTABLISHED, no crossed
     // SUBSCRIBE_OK is legal (§5.1), so the shadow must start ESTABLISHED. (At cancel
     // time the SM is PENDING or ESTABLISHED — never yet TERMINATED.)
     const established = !sub.isPending;
     if (!sub.isTerminated) sub.supersede(); // PENDING or ESTABLISHED → TERMINATED
     if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, requestId);
-    this.subscriptions.delete(requestId as bigint);
+    this.removeSubscription(this.subscriptions, requestId as bigint, 'unsubscribed');
     this.subscriptionTracks.delete(requestId as bigint);
     this.recordCancellation(requestId, 'subscribe', established);
   }
@@ -2142,6 +2884,12 @@ export class Session {
     const validated = this.validateAndReplenish(msg.requestId);
     if (validated.error) return validated.error;
 
+    const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
+    if (filterError) return filterError;
+
+    const relativeError = this.rejectRelativeFetchFilter(msg, validated.replenish);
+    if (relativeError) return relativeError;
+
     // Joining Fetch (0x2/0x3): enforce the MUSTs decidable from protocol state
     // BEFORE creating any fetch state (§9.16.2 / draft-18 §10.12.2).
     if (msg.fetch.fetchType !== 0x1) {
@@ -2184,7 +2932,7 @@ export class Session {
         return [this.sendControl(errorMsg), ...(validated.replenish ?? [])];
       }
 
-      if (this._draftVersion === 18) {
+      if (isRequestStreamDraft(this._draftVersion)) {
         // draft-18 §10.12.2: "A Joining Fetch is only permitted when the
         // associated subscription has Forward State 1; otherwise the publisher
         // MUST respond with a REQUEST_ERROR with error code INVALID_RANGE."
@@ -2226,7 +2974,8 @@ export class Session {
         joiningRequestId: joiningReqId,
         joiningStart: jf.joiningStart,
       });
-      this.incomingFetches.set(msg.requestId as bigint, fetchSm);
+      fetchSm.currentPriority = msg.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as bigint ?? 128n;
+    this.incomingFetches.set(msg.requestId as bigint, fetchSm);
 
       return validated.replenish ?? [];
     }
@@ -2244,6 +2993,7 @@ export class Session {
       sf.endLocation.group,
       sf.endLocation.object,
     );
+    fetchSm.currentPriority = msg.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as bigint ?? 128n;
     this.incomingFetches.set(msg.requestId as bigint, fetchSm);
 
     return validated.replenish ?? [];
@@ -2264,6 +3014,14 @@ export class Session {
    * publisher to save — the current head as the new Joining Location; without
    * this hook a paused track that advanced would resume with a stale one.
    */
+  private fetchLargestLocationProvider: typeof this.largestLocationProvider = null;
+
+  setFetchLargestLocationProvider(provider: NonNullable<typeof this.largestLocationProvider>): void {
+    this.fetchLargestLocationProvider = provider;
+  }
+
+  private readonly updateRevisions = new WeakMap<SubscriptionStateMachine, number>();
+
   private largestLocationProvider: ((subscriptionRequestId: bigint) => { group: bigint; object: bigint } | null) | null = null;
 
   setLargestLocationProvider(provider: (subscriptionRequestId: bigint) => { group: bigint; object: bigint } | null): void {
@@ -2330,7 +3088,7 @@ export class Session {
     // ONLY when it targets a SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS (handled
     // above). On a REQUEST_UPDATE for a normal subscription/fetch/publish it is
     // out of scope → PROTOCOL_VIOLATION.
-    if (this._draftVersion === 18 && msg.parameters.has(MessageParam.TRACK_NAMESPACE_PREFIX as bigint)) {
+    if (isRequestStreamDraft(this._draftVersion) && msg.parameters.has(MessageParam.TRACK_NAMESPACE_PREFIX as bigint)) {
       return this.closeWithError(
         SessionErrorCode.PROTOCOL_VIOLATION,
         `TRACK_NAMESPACE_PREFIX is out of scope for a REQUEST_UPDATE that does not target a SUBSCRIBE_NAMESPACE/SUBSCRIBE_TRACKS (§10.2.14)`,
@@ -2359,6 +3117,10 @@ export class Session {
     // draft-18 §10.9: a PUBLISH_NAMESPACE may be updated on its request stream.
     // We have no per-namespace mutable state to apply yet — acknowledge with
     // REQUEST_OK (or, for v14, no response). Params are accepted as-is.
+    const contextError = this.validateUpdateContext22(msg.parameters, sub ? 'SUBSCRIBE' : fetch ? 'FETCH' : 'PUBLISH_NAMESPACE');
+    if (contextError) return contextError;
+    const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
+    if (filterError) return filterError;
     if (pubNs && !sub && !fetch) {
       if (this._draftVersion === 14) return validated.replenish ?? [];
       const requestOk: RequestOk = { type: 'REQUEST_OK', requestId: msg.requestId, parameters: new Map() };
@@ -2371,7 +3133,7 @@ export class Session {
     // cover publish-initiated subscriptions: an update acknowledgement before
     // PUBLISH_OK has ambiguous correlation on the publish stream.
     if (sub && sub.state !== 'established'
-        && !(this._draftVersion === 18 && sub.state === 'pending' && !sub.isPublishInitiated)) {
+        && !(isRequestStreamDraft(this._draftVersion) && sub.state === 'pending' && !sub.isPublishInitiated)) {
       return this.closeWithError(
         SessionErrorCode.PROTOCOL_VIOLATION,
         `REQUEST_UPDATE for subscription ${msg.existingRequestId} in state ${sub.state}; expected established`,
@@ -2432,12 +3194,14 @@ export class Session {
     // emitted after them carries the current largest and satisfies the save
     // requirement for the resumed state. Failing such an update closed here
     // would reject the very races §10.12.2 requires publishers to tolerate.
-    const wantsResume = this._draftVersion === 18 && isSubscriptionScope
+    const wantsResume = isRequestStreamDraft(this._draftVersion) && isSubscriptionScope
       && sub!.state === 'established'
       && prevForwardState === ForwardState.PAUSED
       && forwardValues !== undefined && forwardValues.length > 0
       && typeof forwardValues[0] === 'bigint' && forwardValues[0] !== 0n;
-    if (wantsResume) {
+    if (this._draftVersion !== 14 && (isSubscriptionScope || fetch)) {
+      const revision = sub ? this.updateRevisions.get(sub) ?? 0 : 0;
+      const provider = fetch ? this.fetchLargestLocationProvider : this.largestLocationProvider;
       // d18 §10.11: "PUBLISH_DONE ... UPDATE_FAILED": an unsuccessful
       // subscription update terminates the subscription. The SESSION emits
       // only the REQUEST_ERROR here — the I/O layer owns the termination
@@ -2446,7 +3210,8 @@ export class Session {
       // stream, none of which bare Session actions can do). The adapter
       // detects the REQUEST_ERROR update response and runs its publishDone.
       const failClosed = (why: string): SessionOutboundAction[] => {
-        const reason = `cannot resume subscription ${msg.existingRequestId}: ${why} (§5.1 requires the REQUEST_UPDATE_OK to carry the current Largest Location)`;
+        if (sub?.isTerminated || (fetch && this.incomingFetches.get(msg.existingRequestId) !== fetch)) return validated.replenish ?? [];
+        const reason = `cannot update subscription ${msg.existingRequestId}: ${why} (REQUEST_UPDATE_OK requires the current Largest Location)`;
         return [this.sendControl({
           type: 'REQUEST_ERROR',
           requestId: msg.requestId,
@@ -2455,26 +3220,33 @@ export class Session {
           errorReason: reason,
         } as RequestErrorMsg), ...(validated.replenish ?? [])];
       };
-      if (!this.largestLocationProvider) {
+      if (!provider) {
         return failClosed('no Largest Location provider is installed');
       }
       let provided: { group: bigint; object: bigint } | null;
       try {
-        provided = this.largestLocationProvider(msg.existingRequestId as bigint);
-      } catch (err) {
-        return failClosed(`the Largest Location provider threw (${err instanceof Error ? err.message : String(err)})`);
+        provided = provider(msg.existingRequestId as bigint);
+      } catch {
+        return failClosed('the Largest Location provider failed');
       }
+      if (sub?.isTerminated || (fetch && this.incomingFetches.get(msg.existingRequestId) !== fetch)) return validated.replenish ?? [];
+      if (sub && (this.updateRevisions.get(sub) ?? 0) !== revision) return failClosed('subscription changed during head lookup');
+      if (sub) this.updateRevisions.set(sub, revision + 1);
       if (provided === null) {
         resumeClearsStale = true;
       } else if (typeof provided === 'object' && provided !== null
           && typeof provided.group === 'bigint' && typeof provided.object === 'bigint'
           && provided.group >= 0n && provided.object >= 0n
-          && provided.group <= MAX_VI64 && provided.object <= MAX_VI64) {
+          && provided.group <= (this._draftVersion === 16 ? (1n << 62n) - 1n : MAX_VI64)
+          && provided.object <= (this._draftVersion === 16 ? (1n << 62n) - 1n : MAX_VI64)) {
         resumeLocation = { group: provided.group, object: provided.object };
       } else {
         return failClosed('the Largest Location provider returned an invalid value');
       }
     }
+    const priority = msg.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0];
+    if (fetch && typeof priority === 'bigint') fetch.currentPriority = priority;
+    if (sub && typeof priority === 'bigint') sub.currentPriority = varint(priority);
     // Apply FORWARD parameter if present
     if (forwardValues && forwardValues.length > 0 && sub) {
       const forwardVal = forwardValues[0];
@@ -2494,9 +3266,16 @@ export class Session {
     // Omitted ⇒ unchanged (per the same section).
     const updatedFilter = msg.parameters.get(MessageParam.SUBSCRIPTION_FILTER)?.[0];
     if (updatedFilter instanceof Uint8Array && sub) {
+      sub.currentFilter = updatedFilter;
       try {
         sub.setRemoteFilterType(decodeSubscriptionFilter(updatedFilter, this._draftVersion).type);
       } catch { /* malformed bytes were already rejected by parameter validation */ }
+    }
+    if (isSubscriptionScope && sub && updatedFilter instanceof Uint8Array) {
+      sub.locationWindow = subscriptionWindow(
+        sub.currentFilter === undefined ? undefined : decodeSubscriptionFilter(sub.currentFilter, this._draftVersion),
+        resumeLocation ?? undefined, this._draftVersion,
+      );
     }
 
     // §8: OBJECT/SUBGROUP_DELIVERY_TIMEOUT MAY appear in REQUEST_UPDATE — the receiver
@@ -2517,9 +3296,12 @@ export class Session {
     // Communicate + SAVE the pre-validated resume location (see above).
     const requestOkParams: Parameters = new Map();
     if (resumeLocation) {
-      requestOkParams.set(MessageParam.LARGEST_OBJECT as bigint, [resumeLocation]);
-      this.incomingJoiningLocations.set(msg.existingRequestId as bigint, resumeLocation);
-    } else if (resumeClearsStale) {
+      const loc = resumeLocation;
+      const value = this._draftVersion === 16 ? new Uint8Array(locationEncodingLength(loc)) : loc;
+      if (value instanceof Uint8Array) writeLocation(loc, value, 0);
+      requestOkParams.set(MessageParam.LARGEST_OBJECT as bigint, [value]);
+      if (wantsResume && this._draftVersion === 18) this.incomingJoiningLocations.set(msg.existingRequestId as bigint, resumeLocation);
+    } else if (resumeClearsStale && wantsResume && this._draftVersion === 18) {
       this.incomingJoiningLocations.delete(msg.existingRequestId as bigint);
     }
 
@@ -2560,11 +3342,19 @@ export class Session {
       );
     }
 
+    const contextError = this.validateUpdateContext22(msg.parameters, incNs ? 'SUBSCRIBE_NAMESPACE' : 'SUBSCRIBE_TRACKS');
+    if (contextError) return contextError;
+    const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
+    if (filterError) return filterError;
+
     // §10.9: a parameter absent from REQUEST_UPDATE leaves its value unchanged.
-    // No TRACK_NAMESPACE_PREFIX → nothing to change; acknowledge.
+    // Forward on SUBSCRIBE_TRACKS changes future subscriptions only (§9.20.18).
+    const forward = isDraft22(this._draftVersion) && incTracks
+      ? msg.parameters.get(MessageParam.FORWARD)?.[0] : undefined;
     const prefixVals = msg.parameters.get(MessageParam.TRACK_NAMESPACE_PREFIX as bigint);
     const newPrefix = prefixVals && prefixVals.length > 0 ? prefixVals[prefixVals.length - 1] : undefined;
     if (newPrefix === undefined) {
+      if (incTracks && typeof forward === 'bigint') incTracks.forward = Number(forward) as ForwardStateValue;
       const ok: RequestOk = { type: 'REQUEST_OK', requestId: msg.requestId, parameters: new Map() };
       return [this.sendControl(ok), ...(replenish ?? [])];
     }
@@ -2585,22 +3375,25 @@ export class Session {
 
     // Overlap is checked against OTHER subscriptions of the SAME type only
     // (§10.18/§10.19 independent overlap spaces), excluding this request itself.
+    // Draft 23 allows overlapping prefixes (§3.6, §4.2).
+    const overlapForbidden = !isDraft23(this._draftVersion);
     if (incNs) {
-      for (const [rid, existing] of this.incomingNamespaceSubscriptions) {
+      for (const [rid, existing] of overlapForbidden ? this.incomingNamespaceSubscriptions : []) {
         if (rid === existingRid || existing.isTerminated) continue;
         if (prefixesOverlap(existing.namespacePrefix, newPrefix)) {
           return this.prefixOverlapError(msg.requestId, 'SUBSCRIBE_NAMESPACE', existingRid, replenish);
         }
       }
-      incNs.updatePrefix(newPrefix);
+      incNs.updatePrefix(newPrefix, this._draftVersion);
     } else if (incTracks) {
-      for (const [rid, existing] of this.incomingTrackSubscriptions) {
+      for (const [rid, existing] of overlapForbidden ? this.incomingTrackSubscriptions : []) {
         if (rid === existingRid) continue;
         if (prefixesOverlap(existing.trackNamespacePrefix, newPrefix)) {
           return this.prefixOverlapError(msg.requestId, 'SUBSCRIBE_TRACKS', existingRid, replenish);
         }
       }
       incTracks.trackNamespacePrefix = newPrefix;
+      if (typeof forward === 'bigint') incTracks.forward = Number(forward) as ForwardStateValue;
     }
 
     const ok: RequestOk = { type: 'REQUEST_OK', requestId: msg.requestId, parameters: new Map() };
@@ -2688,6 +3481,17 @@ export class Session {
       );
     }
 
+    const requestedForward = this.normalizeLocalForwardState(options.forward, 'SUBSCRIBE');
+    if (options.fill !== undefined && !isDraft22(this._draftVersion)) {
+      throw new RangeError(`FILL_PARAMETERS needs draft 22; this session speaks draft ${this._draftVersion}`);
+    }
+    // Encode before allocating: bad local options must not leave a pending request.
+    const filterBytes = options.subscriptionFilter === undefined
+      ? undefined : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
+    const fillBytes = options.fill === undefined
+      ? undefined : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
+    const parameters = authorizationParameters(options);
+
     const requestId = this.requestIdAllocator.allocate();
 
     const sub = SubscriptionStateMachine.createAsSubscriber(requestId, namespace, name);
@@ -2695,7 +3499,6 @@ export class Session {
     this.subscriptionTracks.set(requestId as bigint, { namespace, name });
 
     // §9.2.2: Build subscription parameters from options
-    const parameters: Parameters = new Map();
     if (options.deliveryTimeout !== undefined) {
       parameters.set(MessageParam.DELIVERY_TIMEOUT, [options.deliveryTimeout]);
       // Retain the requested value (ms) so the I/O layer can floor its terminal-
@@ -2710,18 +3513,24 @@ export class Session {
     }
     if (options.groupOrder !== undefined) {
       parameters.set(MessageParam.GROUP_ORDER, [options.groupOrder]);
+      sub.requestedGroupOrder = options.groupOrder === 2n ? 'descending' : 'ascending';
     }
-    if (options.forward !== undefined) {
+    if (requestedForward !== undefined) {
       // §9.2.2.8: FORWARD MAY appear in SUBSCRIBE — initial forward state.
       // Both peers must agree: mirror it into OUR state machine too.
-      parameters.set(MessageParam.FORWARD, [varint(BigInt(options.forward))]);
-      sub.setInitialForwardState(options.forward);
+      parameters.set(MessageParam.FORWARD, [varint(BigInt(requestedForward))]);
+      sub.setInitialForwardState(requestedForward);
     }
-    if (options.subscriptionFilter !== undefined) {
-      const filterBytes = encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
+    if (filterBytes !== undefined) {
       parameters.set(MessageParam.SUBSCRIPTION_FILTER, [filterBytes]);
       // Store for draft-14 SUBSCRIBE_UPDATE replay
       sub.currentFilter = filterBytes;
+    }
+    if (fillBytes !== undefined) {
+      parameters.set(FILL_PARAMETERS, [fillBytes]);
+      if (sub.forwardState === ForwardState.ACTIVE) {
+        this.registerFillRequest(requestId, sub, options.fill!, options.subscriptionFilter);
+      }
     }
 
     const subscribeMsg: Subscribe = {
@@ -2739,10 +3548,11 @@ export class Session {
   }
 
   /**
-   * Initiate an outbound PUBLISH (draft-18 §10.10). We are the publisher: this
+   * Initiate an outbound PUBLISH. We are the publisher: this
    * allocates a Request ID, records publisher-side subscription state with the
    * advertised Track Alias (PENDING until the peer's REQUEST_OK), and produces a
-   * PUBLISH control message. The I/O layer opens a dedicated bidi request stream.
+   * PUBLISH control message. Draft 14/16 use the control stream; draft 18 opens
+   * a dedicated bidi request stream.
    *
    * `trackAlias` is a full uint64-capable bigint; the draft-18 encoder accepts the
    * whole range, while draft-14/16 encoders still range-check it.
@@ -2752,13 +3562,20 @@ export class Session {
    * @param trackAlias The Track Alias the publisher advertises for this track
    * @param options Optional PUBLISH `parameters` and draft-18 `trackProperties`
    *   (§2.5; non-empty Track Properties on draft-14/16 throw).
+   * @see draft-ietf-moq-transport-14 §9.13
+   * @see draft-ietf-moq-transport-16 §9.13
    * @see draft-ietf-moq-transport-18 §10.10
    */
   publish(
     namespace: Uint8Array[],
     name: Uint8Array,
     trackAlias: bigint,
-    options: { parameters?: Parameters; trackProperties?: TrackProperties } = {},
+    options: AuthorizationOptions & {
+      parameters?: Parameters;
+      trackProperties?: TrackProperties;
+      /** draft-22: the accepted SUBSCRIBE_TRACKS that caused this PUBLISH. */
+      subscribeTracksRequestId?: bigint;
+    } = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('publish');
     this.assertNotReservedNamespace(namespace, 'publish');
@@ -2770,17 +3587,56 @@ export class Session {
       );
     }
 
+    // Sender-side API validation must precede request-ID allocation and every
+    // state mutation. The wire value is binary in every supported draft;
+    // treating an arbitrary non-zero value as ACTIVE would emit a malformed
+    // PUBLISH and leave a locally-authorized subscription behind if encoding
+    // later rejected it.
+    this.assertLocalForwardParameter(options.parameters, 'PUBLISH');
+    if (options.subscribeTracksRequestId !== undefined) {
+      const tracks = this.incomingTrackSubscriptions.get(options.subscribeTracksRequestId);
+      if (!isDraft22(this._draftVersion) || tracks?.state !== 'active'
+          || tracks.trackNamespacePrefix.length > namespace.length
+          || !prefixesOverlap(tracks.trackNamespacePrefix, namespace)) {
+        throw new SessionError('PUBLISH requires an active matching draft-22 SUBSCRIBE_TRACKS', 'INVALID_STATE');
+      }
+      // Inherit only when the caller identifies this as a resulting PUBLISH.
+      // Independent publications retain publisher authority (§9.8 / §9.18.1).
+      const parameters = new Map(options.parameters);
+      // Delivery settings become the resulting subscription's initial policy
+      // (22 sections 3.6.2 and 9.8). Authorization belongs to the sender and
+      // MUST NOT be copied (9.20.2); filters not valid on PUBLISH stay local.
+      for (const key of [MessageParam.GROUP_ORDER, MessageParam.SUBSCRIBER_PRIORITY,
+        MessageParam.SUBSCRIPTION_FILTER, MessageParam.OBJECT_DELIVERY_TIMEOUT, MessageParam.SUBGROUP_DELIVERY_TIMEOUT]) {
+        const values = tracks.parameters.get(key);
+        if (values !== undefined) parameters.set(key, values);
+      }
+      parameters.set(MessageParam.FORWARD, [varint(BigInt(tracks.forward))]);
+      // draft-23 §9.19.21: name the SUBSCRIBE_TRACKS this PUBLISH answers, since
+      // overlapping SUBSCRIBE_TRACKS each get their own PUBLISH (§3.6).
+      if (isDraft23(this._draftVersion)) parameters.set(SUBSCRIBE_TRACKS_ID, [varint(options.subscribeTracksRequestId)]);
+      options = { ...options, parameters };
+    }
+    this.assertPublisherAliasAvailable(trackAlias, namespace, name);
+    if (isDraft22(this._draftVersion)) {
+      const error = this.validateMessageParams(options.parameters ?? new Map(), 'PUBLISH');
+      if (error) throw new SessionError(error.reason, 'INVALID_STATE');
+    }
+
     const trackProperties = this.resolveTrackProperties(options.trackProperties, 'PUBLISH');
+    const parameters = authorizationParameters(options, options.parameters);
 
     const requestId = this.requestIdAllocator.allocate();
 
     const sub = SubscriptionStateMachine.createAsPublisher(requestId, namespace, name);
     sub.setOutboundPublishAlias(trackAlias);
+    sub.currentPriority = varint(128n);
     // §5.1 (d18:1948): "A publisher MUST save the Largest Location
     // communicated in ... PUBLISH" — it is this subscription's Joining
     // Location, exactly as with SUBSCRIBE_OK.
     const communicated = this.extractLargestObjectParam(options.parameters);
     if (communicated) this.incomingJoiningLocations.set(requestId as bigint, communicated);
+    if (isDraft22(this._draftVersion)) this.initializePublishPolicy22(sub, options.parameters ?? new Map(), trackProperties);
     // The PUBLISH's FORWARD parameter sets the subscription's initial Forward
     // State (§10.10) — the d18 joining-fetch gate consults it at establish.
     const initialForward = options.parameters?.get(MessageParam.FORWARD)?.[0];
@@ -2795,7 +3651,7 @@ export class Session {
       trackNamespace: namespace,
       trackName: name,
       trackAlias,
-      parameters: options.parameters ?? new Map(),
+      parameters,
       trackProperties,
     };
 
@@ -2848,14 +3704,15 @@ export class Session {
     // draft-18 removed the UNSUBSCRIBE message; the subscriber cancels by tearing
     // down the request stream (RESET_STREAM + STOP_SENDING, §3.3.2) — the I/O layer
     // does that; emit NO control message. draft-14/16 send UNSUBSCRIBE.
-    if (this._draftVersion === 18) return [];
+    if (isRequestStreamDraft(this._draftVersion)) return [];
     return [this.sendControl({ type: 'UNSUBSCRIBE', requestId } as Unsubscribe)];
   }
 
   // ─── Request Update Operations ─────────────────────────────────────────
 
   /**
-   * Roll back a REQUEST_UPDATE whose SEND failed before the peer received it. The
+   * Roll back a REQUEST_UPDATE whose admission or write failed. Only admission
+   * failure proves it unsent; a failed write may have reached the peer. The
    * update allocated a Request ID and a {@link pendingUpdates} record (drafts
    * 16/18 defer the state change to REQUEST_OK), which must be dropped so a later
    * response cannot be mis-applied to an update that never went out — and so the
@@ -2863,8 +3720,30 @@ export class Session {
    * (draft-14 applies the change inline with no pending record; a draft-14 update
    * send failure is a control-stream error handled session-fatally.)
    */
-  rollbackRequestUpdate(requestId: bigint): void {
+  rollbackRequestUpdate(requestId: bigint, unsent = false): boolean {
+    this.requests.end('sent', requestId, unsent ? 'unsent' : 'ended');
+    const reclaimed = this.requestIdAllocator.releaseUnsent(requestId);
     this.pendingUpdates.delete(requestId as bigint);
+    this.fillRequests.delete(requestId as bigint);
+    return reclaimed;
+  }
+
+  private validateUpdateContext22(params: Parameters, requestType: string): SessionOutboundAction[] | undefined {
+    if (!isDraft22(this._draftVersion)) return undefined;
+    for (const key of params.keys()) {
+      const scopes = (isDraft23(this._draftVersion) ? VALID_PARAMS_FOR_MESSAGE_TYPE_23 : VALID_PARAMS_FOR_MESSAGE_TYPE_22).get(key);
+      if (!scopes) continue;
+      const prefixUpdate = key === MessageParam.TRACK_NAMESPACE_PREFIX
+        && (requestType === 'SUBSCRIBE_NAMESPACE' || requestType === 'SUBSCRIBE_TRACKS');
+      const subscriptionOnly = key === FILL_PARAMETERS || key === MessageParam.SUBSCRIPTION_FILTER
+        || (key >= 0x25n && key <= 0x28n);
+      if (!prefixUpdate && (!scopes.has(requestType) || (requestType === 'FETCH' && subscriptionOnly))) {
+        return this.closeWithError(
+          isDraft23(this._draftVersion) ? SessionErrorCode.INVALID_PARAMETER : SessionErrorCode.PROTOCOL_VIOLATION,
+          `Parameter 0x${key.toString(16)} is out of scope for REQUEST_UPDATE on ${requestType} (9.20)`);
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -2877,6 +3756,26 @@ export class Session {
     options: RequestUpdateOptions = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('requestUpdate');
+    if (options.subscriberPriority !== undefined && (options.subscriberPriority < 0n || options.subscriberPriority > 255n)) throw new RangeError('Update priority must be between 0 and 255');
+    const requestedForward = this.normalizeLocalForwardState(options.forward, 'REQUEST_UPDATE');
+    // draft-22 §9.1.7: never more than the peer's MAX_REQUEST_UPDATES unanswered
+    // updates on one request stream; each REQUEST_OK / REQUEST_ERROR restores one.
+    if (isDraft22(this._draftVersion) && this._peerMaxRequestUpdates > 0n) {
+      let outstanding = 0n;
+      for (const pending of this.pendingUpdates.values()) {
+        if (pending.existingRequestId === (existingRequestId as bigint)) outstanding += 1n;
+      }
+      if (outstanding >= this._peerMaxRequestUpdates) {
+        throw new SessionError(
+          `${outstanding} REQUEST_UPDATEs on request ${existingRequestId} are unanswered; the peer's MAX_REQUEST_UPDATES is ${this._peerMaxRequestUpdates}`,
+          'INVALID_STATE',
+        );
+      }
+    }
+    if (options.fill !== undefined && !isDraft22(this._draftVersion)) {
+      throw new RangeError(`FILL_PARAMETERS needs draft 22; this session speaks draft ${this._draftVersion}`);
+    }
+    const parameters = authorizationParameters(options);
 
     // draft-18 §10.9.2: a prefix update targets an outbound SUBSCRIBE_NAMESPACE /
     // SUBSCRIBE_TRACKS request (tracked in separate maps, not `subscriptions`).
@@ -2885,6 +3784,21 @@ export class Session {
       return this.requestUpdatePrefix(existingRequestId, options);
     }
 
+    const fetch = this.fetches.get(existingRequestId);
+    if (fetch) {
+      if (this._draftVersion === 14 || fetch.isCompleted) throw new SessionError('FETCH is not updatable', 'INVALID_STATE');
+      const allowed = new Set(['subscriberPriority', 'authTokens']);
+      if (Object.keys(options).some(key => !allowed.has(key) && options[key as keyof RequestUpdateOptions] !== undefined)) {
+        throw new SessionError('Only priority and authorization can update FETCH', 'INVALID_STATE');
+      }
+      if (options.subscriberPriority !== undefined) parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
+      const requestId = this.requestIdAllocator.allocate();
+      this.pendingUpdates.set(requestId, { existingRequestId, ...(options.subscriberPriority !== undefined ? { subscriberPriority: options.subscriberPriority } : {}) });
+      return { requestId, actions: [this.sendControl({ type: 'REQUEST_UPDATE', requestId, existingRequestId, parameters })] };
+    }
+    if (this._draftVersion === 16 && this.incomingSubscriptions.get(existingRequestId)?.isPublishInitiated) {
+      return this.updateIncomingSubscription(existingRequestId, options);
+    }
     const sub = this.subscriptions.get(existingRequestId as bigint);
     if (!sub) {
       throw new SessionError(
@@ -2906,7 +3820,7 @@ export class Session {
     // draft-18 §10.12.2 contemplates REQUEST_UPDATE racing establishment
     // ("process any pending REQUEST_UPDATE messages ... before evaluating"),
     // so a d18 subscriber may update a still-PENDING subscription.
-    const updatableWhilePending = this._draftVersion === 18 && sub.state === 'pending';
+    const updatableWhilePending = isRequestStreamDraft(this._draftVersion) && sub.state === 'pending';
     if (sub.state !== 'established' && !updatableWhilePending) {
       throw new SessionError(
         `Cannot update subscription in state ${sub.state}; expected established`,
@@ -2914,14 +3828,19 @@ export class Session {
       );
     }
 
+    const filterBytes = options.subscriptionFilter === undefined ? undefined
+      : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
+    const fillBytes = options.fill === undefined ? undefined
+      : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
+    if (options.subgroupDeliveryTimeout !== undefined && !isRequestStreamDraft(this._draftVersion)) {
+      throw new SessionError('subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) is draft-18 only', 'INVALID_STATE');
+    }
     const requestId = this.requestIdAllocator.allocate();
 
     // Build parameters
-    const parameters: Parameters = new Map();
-
     // FORWARD parameter
-    if (options.forward !== undefined) {
-      parameters.set(MessageParam.FORWARD, [varint(BigInt(options.forward))]);
+    if (requestedForward !== undefined) {
+      parameters.set(MessageParam.FORWARD, [varint(BigInt(requestedForward))]);
     } else if (this._draftVersion === 14) {
       // Draft-14 §9.10: Forward is a mandatory inline field.
       // Replay current value to avoid unintentional state change.
@@ -2932,7 +3851,7 @@ export class Session {
     // SUBSCRIBER_PRIORITY parameter
     if (options.subscriberPriority !== undefined) {
       parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
-      sub.currentPriority = options.subscriberPriority;
+      if (this._draftVersion === 14) sub.currentPriority = options.subscriberPriority;
     } else if (this._draftVersion === 14 && sub.currentPriority !== undefined) {
       // Draft-14 §9.10: Subscriber Priority is a mandatory inline field.
       // Replay current value to avoid resetting to codec default (128).
@@ -2940,26 +3859,16 @@ export class Session {
     }
 
     // §9.2.2.5: SUBSCRIPTION_FILTER MAY appear in REQUEST_UPDATE
-    if (options.subscriptionFilter !== undefined) {
-      const filterBytes = encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
+    if (filterBytes !== undefined) {
       parameters.set(MessageParam.SUBSCRIPTION_FILTER, [filterBytes]);
       // Update stored filter for future draft-14 replays
-      sub.currentFilter = filterBytes;
+      if (this._draftVersion === 14) sub.currentFilter = filterBytes;
     } else if (this._draftVersion === 14 && sub.currentFilter) {
       // Draft-14 §9.10: Start Location and End Group are mandatory inline fields.
       // If no new filter specified, replay the current filter to avoid widening.
       parameters.set(MessageParam.SUBSCRIPTION_FILTER, [sub.currentFilter]);
     }
 
-    // §8 / §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06) is a draft-18-only Message
-    // Parameter — emitting it on draft-14/16 would make a conformant peer close on
-    // the unknown parameter, so reject it locally outside draft-18.
-    if (options.subgroupDeliveryTimeout !== undefined && this._draftVersion !== 18) {
-      throw new SessionError(
-        'subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) is draft-18 only',
-        'INVALID_STATE',
-      );
-    }
     // §8: OBJECT/SUBGROUP_DELIVERY_TIMEOUT MAY appear in REQUEST_UPDATE. STAGE the new
     // values on the pending record (drafts 16/18 apply on REQUEST_OK; draft-14 inline
     // below) so a rejected update / write rollback cannot commit them prematurely. An
@@ -2970,12 +3879,19 @@ export class Session {
     if (options.subgroupDeliveryTimeout !== undefined) {
       parameters.set(MessageParam.SUBGROUP_DELIVERY_TIMEOUT, [options.subgroupDeliveryTimeout]);
     }
+    if (fillBytes !== undefined) {
+      parameters.set(FILL_PARAMETERS, [fillBytes]);
+      this.registerFillRequest(requestId, sub, options.fill!, options.subscriptionFilter);
+    }
 
     if (this._draftVersion === 14) {
       // Draft-14 §9.10: "There is no control message in response to a
       // SUBSCRIBE_UPDATE." Apply state changes immediately.
-      if (options.forward !== undefined) {
-        sub.updateForwardState(options.forward);
+      if (requestedForward !== undefined) {
+        sub.updateForwardState(requestedForward);
+      }
+      if (options.subscriptionFilter !== undefined) {
+        sub.locationWindow = subscriptionWindow(options.subscriptionFilter, undefined, this._draftVersion);
       }
       if (options.objectDeliveryTimeout !== undefined) {
         sub.requestedDeliveryTimeoutMs = Number(options.objectDeliveryTimeout);
@@ -2986,13 +3902,17 @@ export class Session {
       const pending: {
         existingRequestId: bigint; forward?: ForwardStateValue;
         objectDeliveryTimeoutMs?: number; subgroupDeliveryTimeoutMs?: number;
+        subscriptionFilter?: Uint8Array; subscriberPriority?: Varint;
       } = { existingRequestId: existingRequestId as bigint };
-      if (options.forward !== undefined) {
-        // Normalize: callers pass boolean or ForwardStateValue; state is 0/1.
-        pending.forward = options.forward ? ForwardState.ACTIVE : ForwardState.PAUSED;
+      if (requestedForward !== undefined) {
+        pending.forward = requestedForward;
       }
       if (options.objectDeliveryTimeout !== undefined) pending.objectDeliveryTimeoutMs = Number(options.objectDeliveryTimeout);
       if (options.subgroupDeliveryTimeout !== undefined) pending.subgroupDeliveryTimeoutMs = Number(options.subgroupDeliveryTimeout);
+      if (options.subscriptionFilter !== undefined) {
+        pending.subscriptionFilter = parameters.get(MessageParam.SUBSCRIPTION_FILTER)![0] as Uint8Array;
+      }
+      if (options.subscriberPriority !== undefined) pending.subscriberPriority = options.subscriberPriority;
       this.pendingUpdates.set(requestId as bigint, pending);
     }
 
@@ -3019,7 +3939,7 @@ export class Session {
     existingRequestId: bigint,
     options: RequestUpdateOptions,
   ): RequestResult {
-    if (this._draftVersion !== 18) {
+    if (!isRequestStreamDraft(this._draftVersion)) {
       throw new SessionError(
         `Track Namespace Prefix REQUEST_UPDATE requires draft-18 (current draft-${this._draftVersion})`,
         'INVALID_STATE',
@@ -3037,24 +3957,32 @@ export class Session {
     }
 
     const prefix = options.trackNamespacePrefix;
-    if (!prefix) {
+    const forward = this.normalizeLocalForwardState(options.forward, 'REQUEST_UPDATE');
+    const supportsForward = isDraft22(this._draftVersion) && trackSub !== undefined;
+    if (!prefix && !(supportsForward && forward !== undefined)) {
       throw new SessionError(
         `REQUEST_UPDATE for a ${target === 'namespace' ? 'SUBSCRIBE_NAMESPACE' : 'SUBSCRIBE_TRACKS'} requires trackNamespacePrefix`,
         'INVALID_STATE',
       );
     }
+    if (forward !== undefined && !supportsForward) {
+      throw new SessionError('FORWARD prefix updates require draft-22 SUBSCRIBE_TRACKS', 'INVALID_STATE');
+    }
     try {
-      validateTrackNamespacePrefix(prefix);
+      if (prefix) validateTrackNamespacePrefix(prefix);
     } catch (e) {
       throw new SessionError(e instanceof Error ? e.message : 'Malformed Track Namespace Prefix', 'PROTOCOL_VIOLATION');
     }
 
+    const parameters = authorizationParameters(options);
+    if (prefix) parameters.set(MessageParam.TRACK_NAMESPACE_PREFIX, [prefix]);
     const requestId = this.requestIdAllocator.allocate();
-    const parameters: Parameters = new Map([[MessageParam.TRACK_NAMESPACE_PREFIX as bigint, [prefix]]]);
+    if (forward !== undefined) parameters.set(MessageParam.FORWARD, [varint(BigInt(forward))]);
     this.pendingUpdates.set(requestId as bigint, {
       existingRequestId: existingRequestId as bigint,
-      namespacePrefix: prefix,
+      ...(prefix === undefined ? {} : { namespacePrefix: prefix }),
       prefixTarget: target,
+      ...(forward === undefined ? {} : { forward }),
     });
     const updateMsg: RequestUpdate = { type: 'REQUEST_UPDATE', requestId, existingRequestId, parameters };
     return { requestId, actions: [this.sendControl(updateMsg)] };
@@ -3071,6 +3999,7 @@ export class Session {
     options: FetchOptions,
   ): RequestResult {
     this.assertEstablishedOrDraining('fetch');
+    const parameters = authorizationParameters(options);
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3087,6 +4016,7 @@ export class Session {
       options.startObject,
       options.endGroup,
       options.endObject,
+      [...namespace, name].map(bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')).join('/'),
     );
     this.fetches.set(requestId as bigint, fetchSm);
 
@@ -3105,7 +4035,7 @@ export class Session {
     if (
       endLocation.group < startLocation.group ||
       (endLocation.group === startLocation.group &&
-        endLocation.object < startLocation.object)
+        endLocation.object !== 0n && endLocation.object < startLocation.object)
     ) {
       throw new SessionError(
         `FETCH endLocation (${endLocation.group},${endLocation.object}) < startLocation (${startLocation.group},${startLocation.object}) — §9.16`,
@@ -3123,7 +4053,6 @@ export class Session {
 
     // §10.2: a requested Group Order travels as the GROUP_ORDER (0x22) parameter
     // — Ascending = 0x1, Descending = 0x2. Omitted ⇒ Ascending on decode.
-    const parameters: Parameters = new Map();
     if (options.groupOrder !== undefined) {
       parameters.set(MessageParam.GROUP_ORDER, [varint(options.groupOrder === 'descending' ? 2n : 1n)]);
     }
@@ -3158,6 +4087,13 @@ export class Session {
    */
   joiningFetch(options: JoiningFetchOptions): RequestResult {
     this.assertEstablishedOrDraining('joiningFetch');
+    const parameters = authorizationParameters(options);
+    if (options.subscriberPriority !== undefined) {
+      if (options.subscriberPriority < 0n || options.subscriberPriority > 255n) {
+        throw new RangeError(`SUBSCRIBER_PRIORITY must be 0-255, got ${options.subscriberPriority}`);
+      }
+      parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
+    }
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3194,7 +4130,8 @@ export class Session {
       fetchType,
       joiningRequestId: options.joiningRequestId,
       joiningStart: options.joiningStart,
-    });
+    }, sub.trackKey);
+    fetchSm.currentPriority = options.subscriberPriority ?? 128n;
     this.fetches.set(requestId as bigint, fetchSm);
 
     // No width narrowing here: the field is vi64 on draft-18 (a peer-allocated
@@ -3207,7 +4144,6 @@ export class Session {
     };
 
     // §10.2: a requested Group Order travels as the GROUP_ORDER (0x22) parameter.
-    const parameters: Parameters = new Map();
     if (options.groupOrder !== undefined) {
       parameters.set(MessageParam.GROUP_ORDER, [varint(options.groupOrder === 'descending' ? 2n : 1n)]);
     }
@@ -3272,6 +4208,7 @@ export class Session {
     const range = resolveJoiningFetchRange(
       { fetchType: joining.fetchType, joiningStart: joining.joiningStart },
       anchor,
+      { draftVersion: this.draftVersion },
     );
     fetchSm.setResolvedRange(
       range.startLocation.group,
@@ -3318,6 +4255,7 @@ export class Session {
     // Capture the phase BEFORE sendFetchCancel transitions the SM.
     const established = fetch.isTransferring;
     fetch.sendFetchCancel();
+    this.requests.end('sent', requestId);
 
     // Drop the fetch from tracking. Record a crossed-message shadow ONLY for a
     // Pending FETCH cancellation: a transferring FETCH has received its
@@ -3328,7 +4266,7 @@ export class Session {
     this.fetches.delete(requestId as bigint);
     if (!established) this.recordCancellation(requestId, 'fetch', false);
 
-    if (this._draftVersion === 18) {
+    if (isRequestStreamDraft(this._draftVersion)) {
       // draft-18 removed the FETCH_CANCEL control message (§3.3.2): cancellation
       // is STOP_SENDING / RESET_STREAM on the request + data streams, performed by
       // the I/O layer. No control message is emitted.
@@ -3353,6 +4291,9 @@ export class Session {
   handleFetchStreamFinished(requestId: bigint): void {
     const fetch = this.fetches.get(requestId as bigint);
     if (!fetch) return;
+    // Malformed-Track cancellation owns the request reset. A locally discarded
+    // reader must not reclaim that state and turn the reset into a clean FIN.
+    if (isRequestStreamDraft(this._draftVersion) && fetch.isCompleted) return;
     // §10.13: the data stream ended. Reclaim only once the FETCH_OK response has
     // ALSO been seen; if it has NOT arrived yet, KEEP the fetch so a later FETCH_OK
     // is matched (not treated as an unknown-request §9.1 close). handleFetchOk
@@ -3379,8 +4320,20 @@ export class Session {
   /**
    * Get track info by alias.
    */
-  getTrackByAlias(alias: Varint) {
+  getTrackByAlias(alias: bigint) {
     return this.trackAliases.getByAlias(alias);
+  }
+
+  /** Live subscriber-side requests sharing one peer-assigned Track Alias. */
+  getSubscriberRequestsForAlias(alias: bigint): SubscriptionStateMachine[] {
+    const result: SubscriptionStateMachine[] = [];
+    const owners = this.trackAliases.ownerView(alias);
+    if (!owners) return result;
+    for (const id of owners) {
+      const sub = this.subscriptions.get(id) ?? this.incomingSubscriptions.get(id);
+      if (sub && !sub.isTerminated) result.push(sub);
+    }
+    return result;
   }
 
   // ─── Namespace Discovery Operations ──────────────────────────────────
@@ -3395,8 +4348,10 @@ export class Session {
   subscribeNamespace(
     namespacePrefix: Uint8Array[],
     subscribeOptions: Varint = varint(0n),
+    options: AuthorizationOptions = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('subscribeNamespace');
+    const parameters = authorizationParameters(options);
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3415,7 +4370,7 @@ export class Session {
       requestId,
       trackNamespacePrefix: namespacePrefix,
       ...(this._draftVersion === 14 ? {} : { subscribeOptions }),
-      parameters: new Map(),
+      parameters,
     };
 
     if (this._draftVersion === 14) {
@@ -3427,6 +4382,7 @@ export class Session {
     }
 
     // Draft-16 §6.1: SUBSCRIBE_NAMESPACE opens a bidi stream
+    this.requests.message(subscribeMsg, 'sent', this._draftVersion);
     const action: OpenNamespaceStreamAction = {
       type: 'open_namespace_stream',
       requestId,
@@ -3448,7 +4404,7 @@ export class Session {
    * I/O layer opens the stream and routes the first REQUEST_OK / REQUEST_ERROR
    * plus follow-up PUBLISH_BLOCKED messages.
    */
-  subscribeTracks(namespacePrefix: Uint8Array[]): RequestResult {
+  subscribeTracks(namespacePrefix: Uint8Array[], options: AuthorizationOptions = {}): RequestResult {
     this.assertEstablishedOrDraining('subscribeTracks');
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3456,22 +4412,24 @@ export class Session {
         this._newSessionUri ?? '',
       );
     }
-    if (this._draftVersion !== 18) {
+    if (!isRequestStreamDraft(this._draftVersion)) {
       throw new SessionError('SUBSCRIBE_TRACKS is a draft-18 message', 'INVALID_STATE');
     }
 
+    const parameters = authorizationParameters(options);
     const requestId = this.requestIdAllocator.allocate();
     this.trackSubscriptions.set(requestId as bigint, {
       trackNamespacePrefix: namespacePrefix,
       state: 'pending',
       blockedTracks: [],
+      forward: ForwardState.ACTIVE,
     });
 
     const msg: SubscribeTracks = {
       type: 'SUBSCRIBE_TRACKS',
       requestId,
       trackNamespacePrefix: namespacePrefix,
-      parameters: new Map(),
+      parameters,
     };
     return { requestId, actions: [this.sendControl(msg)] };
   }
@@ -3513,6 +4471,7 @@ export class Session {
 
   /** Handle FIN / reset on a SUBSCRIBE_TRACKS response stream — terminate it. */
   handleSubscribeTracksStreamClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const ts = this.trackSubscriptions.get(requestId as bigint);
     if (!ts) return [];
     ts.state = 'terminated';
@@ -3534,9 +4493,11 @@ export class Session {
    */
   publishNamespace(
     namespace: Uint8Array[],
+    options: AuthorizationOptions = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('publishNamespace');
     this.assertNotReservedNamespace(namespace, 'publishNamespace');
+    const parameters = authorizationParameters(options);
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3555,7 +4516,7 @@ export class Session {
       type: 'PUBLISH_NAMESPACE',
       requestId,
       trackNamespace: namespace,
-      parameters: new Map(),
+      parameters,
     };
 
     return {
@@ -3598,7 +4559,7 @@ export class Session {
 
     // draft-18 §3.3.2: no PUBLISH_NAMESPACE_DONE on the wire — withdrawal is a
     // request-stream cancellation handled by the I/O layer. Terminate state only.
-    if (this._draftVersion === 18) {
+    if (isRequestStreamDraft(this._draftVersion)) {
       return [];
     }
 
@@ -3628,8 +4589,10 @@ export class Session {
   trackStatus(
     namespace: Uint8Array[],
     name: Uint8Array,
+    options: AuthorizationOptions = {},
   ): RequestResult {
     this.assertEstablishedOrDraining('trackStatus');
+    const parameters = authorizationParameters(options);
 
     if (this._state === SessionState.DRAINING) {
       throw new SessionDrainingError(
@@ -3648,7 +4611,7 @@ export class Session {
       requestId,
       trackNamespace: namespace,
       trackName: name,
-      parameters: new Map(),
+      parameters,
     };
 
     return {
@@ -3666,12 +4629,14 @@ export class Session {
    */
   private resolveTrackProperties(trackProperties: TrackProperties | undefined, context: string): TrackProperties {
     const props = trackProperties ?? new Map();
-    if (this._draftVersion !== 18 && props.size > 0) {
+    if (!isRequestStreamDraft(this._draftVersion) && props.size > 0) {
       throw new SessionError(
         `Track Properties on ${context} require draft-18 (current draft-${this._draftVersion})`,
         'INVALID_STATE',
       );
     }
+    const fault = this.receivedTrackPropertyFault(props);
+    if (fault) throw new SessionError(`${context}: ${fault}`, 'INVALID_STATE');
     return props;
   }
 
@@ -3785,6 +4750,7 @@ export class Session {
    * request.
    */
   handleNamespaceStreamClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const nsSm = this.namespaceSubscriptions.get(requestId as bigint);
     if (!nsSm) return [];
     if (nsSm.isActive) {
@@ -3794,10 +4760,35 @@ export class Session {
     return [];
   }
 
+  /** Admit a draft-16 namespace opener and reject unsupported serving (§4 / §6.1). */
+  handleNamespaceStreamRequest(msg: SubscribeNamespace): SessionOutboundAction[] {
+    this.requests.message(msg, 'received', this._draftVersion);
+    if (this._draftVersion !== 16
+        || (this._state !== SessionState.ESTABLISHED && this._state !== SessionState.DRAINING)
+        || msg.type !== 'SUBSCRIBE_NAMESPACE') {
+      return this.closeWithError(SessionErrorCode.PROTOCOL_VIOLATION, 'Invalid namespace stream opener');
+    }
+    const paramError = this.validateControlMessageParams(msg);
+    if (paramError) return this.closeWithError(paramError.error, paramError.reason);
+    if (msg.subscribeOptions !== 0n && msg.subscribeOptions !== 1n && msg.subscribeOptions !== 2n) {
+      return this.closeWithError(SessionErrorCode.PROTOCOL_VIOLATION, 'Invalid SUBSCRIBE_NAMESPACE Subscribe Options (9.24)');
+    }
+    const validated = this.validateAndReplenish(msg.requestId);
+    if (validated.error) return validated.error;
+    try {
+      validateTrackNamespacePrefix(msg.trackNamespacePrefix);
+    } catch (error) {
+      return this.closeWithError(SessionErrorCode.PROTOCOL_VIOLATION,
+        error instanceof Error ? error.message : 'Malformed namespace prefix');
+    }
+    return [...this.handleUnsupportedControlMessage(msg), ...(validated.replenish ?? [])];
+  }
+
   handleNamespaceStreamMessage(
     requestId: bigint,
     msg: ControlMessage,
   ): SessionOutboundAction[] {
+    this.requests.message({ ...msg, requestId } as ControlMessage, 'received', this._draftVersion);
     const nsSm = this.namespaceSubscriptions.get(requestId as bigint);
     if (!nsSm) {
       return this.closeWithError(
@@ -3824,6 +4815,11 @@ export class Session {
           nsSm.namespacePrefix, nsMsg.trackNamespaceSuffix,
         );
         if (nsValidationError) return nsValidationError;
+        // draft-23 §9.15: NAMESPACE carries Parameters, but none are defined for it.
+        if (isDraft23(this._draftVersion) && (nsMsg.parameters?.size ?? 0) > 0) {
+          const paramError = this.validateMessageParams(nsMsg.parameters!, 'NAMESPACE');
+          if (paramError) return this.closeWithError(paramError.error, paramError.reason);
+        }
         nsSm.handleNamespace(nsMsg.trackNamespaceSuffix);
         return [];
       }
@@ -3840,11 +4836,14 @@ export class Session {
         // 'PROTOCOL_VIOLATION'."
         if (!nsSm.hasDiscoveredSuffix(ndMsg.trackNamespaceSuffix)) {
           return this.closeWithError(
-            SessionErrorCode.PROTOCOL_VIOLATION,
+            // draft-23 §12.2: a message in the wrong order is UNEXPECTED_MESSAGE.
+            isDraft23(this._draftVersion) ? SessionErrorCode.UNEXPECTED_MESSAGE : SessionErrorCode.PROTOCOL_VIOLATION,
             `NAMESPACE_DONE for suffix not previously announced via NAMESPACE (§6.1)`,
           );
         }
-        nsSm.handleNamespaceDone();
+        // DONE withdraws only this suffix; discovery continues (d16 §9.23,
+        // d18 §10.17–10.18, d22 §4.2).
+        nsSm.withdrawNamespace(ndMsg.trackNamespaceSuffix);
         return [];
       }
 
@@ -3929,15 +4928,17 @@ export class Session {
         message: msg,
       };
       // draft-18: track the inbound announce so a stream FIN/reset can withdraw it.
-      if (this._draftVersion === 18) {
+      if (isRequestStreamDraft(this._draftVersion)) {
         this.incomingPublishNamespaces.set(msg.requestId as bigint, { namespace: msg.trackNamespace });
       }
       return [this.sendControl(okMsg), notifyAction, ...(validated.replenish ?? [])];
     }
 
-    // Match found — record the announced namespace.
-    match.nsSm.handleNamespace(msg.trackNamespace);
-    if (this._draftVersion === 18) {
+    // Match found — record the announced namespace. Draft 23 allows overlapping
+    // namespace subscriptions (§4.2), so every one that matches sees it.
+    const matches = isDraft23(this._draftVersion) ? this.findNamespaceSubscriptionsByPrefix(msg.trackNamespace) : [match];
+    for (const m of matches) m.nsSm.handleNamespace(msg.trackNamespace);
+    if (isRequestStreamDraft(this._draftVersion)) {
       this.incomingPublishNamespaces.set(msg.requestId as bigint, { namespace: msg.trackNamespace });
     }
 
@@ -3945,13 +4946,13 @@ export class Session {
       ? { type: 'PUBLISH_NAMESPACE_OK', requestId: msg.requestId }
       : { type: 'REQUEST_OK', requestId: msg.requestId, parameters: new Map() };
 
-    const notifyAction: NotifyNamespaceAction = {
+    const notifyActions: NotifyNamespaceAction[] = matches.map((m) => ({
       type: 'notify_namespace',
-      requestId: match.nsSm.requestId,
+      requestId: m.nsSm.requestId,
       message: msg,
-    };
+    }));
 
-    return [this.sendControl(okMsg), notifyAction, ...(validated.replenish ?? [])];
+    return [this.sendControl(okMsg), ...notifyActions, ...(validated.replenish ?? [])];
   }
 
   /**
@@ -3967,8 +4968,10 @@ export class Session {
     const entry = this.incomingPublishNamespaces.get(requestId as bigint);
     if (!entry) return [];
     this.incomingPublishNamespaces.delete(requestId as bigint);
-    const match = this.findNamespaceSubscriptionByPrefix(entry.namespace);
-    if (match) match.nsSm.withdrawNamespace(entry.namespace);
+    const matches = isDraft23(this._draftVersion)
+      ? this.findNamespaceSubscriptionsByPrefix(entry.namespace)
+      : [this.findNamespaceSubscriptionByPrefix(entry.namespace)];
+    for (const match of matches) match?.nsSm.withdrawNamespace(entry.namespace);
     return [];
   }
 
@@ -4004,7 +5007,8 @@ export class Session {
     if (reserved) return reserved;
 
     // Reject a prefix that overlaps an existing non-terminated incoming sub.
-    for (const existing of this.incomingNamespaceSubscriptions.values()) {
+    // Draft 23 allows overlapping SUBSCRIBE_NAMESPACE prefixes (§4.2).
+    for (const existing of isDraft23(this._draftVersion) ? [] : this.incomingNamespaceSubscriptions.values()) {
       if (existing.isTerminated) continue;
       if (prefixesOverlap(existing.namespacePrefix, msg.trackNamespacePrefix)) {
         const errorMsg: RequestErrorMsg = {
@@ -4074,12 +5078,8 @@ export class Session {
 
   /**
    * Publisher-side: emit NAMESPACE_DONE for a previously announced suffix on an
-   * accepted incoming SUBSCRIBE_NAMESPACE stream (§10.18). Locally this is a
-   * PER-SUFFIX withdrawal from our publisher bookkeeping (via `withdrawNamespace`,
-   * NOT the terminal `NamespaceStateMachine.sendNamespaceDone()`), so our incoming
-   * machine stays ACTIVE and may emit further NAMESPACE / NAMESPACE_DONE. The
-   * RECEIVING subscriber, however, treats NAMESPACE_DONE as TERMINATING its
-   * namespace subscription (§6.1, `handleNamespaceDone`).
+   * accepted incoming SUBSCRIBE_NAMESPACE stream (d18 §10.18). Both endpoints
+   * keep discovery ACTIVE while withdrawing only this suffix.
    */
   sendNamespaceDone(requestId: bigint, suffix: Uint8Array[]): SessionOutboundAction[] {
     const nsSm = this.requireActiveIncomingNamespaceSub(requestId, 'sendNamespaceDone');
@@ -4110,6 +5110,7 @@ export class Session {
    * cancellation signal is the stream close itself, so no outbound actions.
    */
   handleInboundSubscribeNamespaceClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     this.incomingNamespaceSubscriptions.delete(requestId as bigint);
     return [];
   }
@@ -4132,6 +5133,18 @@ export class Session {
     const validated = this.validateAndReplenish(msg.requestId);
     if (validated.error) return validated.error;
 
+    // Draft 23 §1.6 / §12.3: refuse unsupported fills rather than promise them.
+    if (isDraft23(this._draftVersion) && msg.parameters.has(FILL_PARAMETERS)) {
+      return [this.sendControl({
+        type: 'REQUEST_ERROR', requestId: msg.requestId,
+        errorCode: RequestErrorCode.NOT_SUPPORTED, retryInterval: varint(0n),
+        errorReason: 'SUBSCRIBE_TRACKS fills are not supported',
+      }), ...(validated.replenish ?? [])];
+    }
+
+    const filterError = this.rejectUnsupportedRangeFilters(msg.requestId, msg.parameters);
+    if (filterError) return filterError;
+
     try {
       validateTrackNamespacePrefix(msg.trackNamespacePrefix);
     } catch (e) {
@@ -4147,7 +5160,8 @@ export class Session {
 
     // Overlap is checked ONLY against other incoming SUBSCRIBE_TRACKS — a
     // SUBSCRIBE_TRACKS prefix may coexist with a SUBSCRIBE_NAMESPACE prefix.
-    for (const existing of this.incomingTrackSubscriptions.values()) {
+    // Draft 23 allows overlapping SUBSCRIBE_TRACKS prefixes (§3.6).
+    for (const existing of isDraft23(this._draftVersion) ? [] : this.incomingTrackSubscriptions.values()) {
       if (prefixesOverlap(existing.trackNamespacePrefix, msg.trackNamespacePrefix)) {
         const errorMsg: RequestErrorMsg = {
           type: 'REQUEST_ERROR',
@@ -4163,6 +5177,9 @@ export class Session {
     this.incomingTrackSubscriptions.set(msg.requestId as bigint, {
       trackNamespacePrefix: msg.trackNamespacePrefix,
       state: 'pending',
+      parameters: new Map(msg.parameters),
+      forward: isDraft22(this._draftVersion) && msg.parameters.get(MessageParam.FORWARD)?.[0] === 0n
+        ? ForwardState.PAUSED : ForwardState.ACTIVE,
     });
     return validated.replenish ?? [];
   }
@@ -4219,7 +5236,7 @@ export class Session {
   }
 
   /** Whether we are serving an incoming SUBSCRIBE_TRACKS (pending or active). */
-  getIncomingTrackSubscription(requestId: bigint): { trackNamespacePrefix: Uint8Array[]; state: 'pending' | 'active' } | undefined {
+  getIncomingTrackSubscription(requestId: bigint): { trackNamespacePrefix: Uint8Array[]; state: 'pending' | 'active'; forward: ForwardStateValue } | undefined {
     return this.incomingTrackSubscriptions.get(requestId as bigint);
   }
 
@@ -4228,12 +5245,13 @@ export class Session {
    * (draft-18 §10.19). Drops publisher-side state; no-op if none exists.
    */
   handleInboundSubscribeTracksClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     this.incomingTrackSubscriptions.delete(requestId as bigint);
     return [];
   }
 
   /**
-   * Cancel an inbound PUBLISH / SUBSCRIBE / FETCH on a FIN/reset of its request
+   * Cancel an inbound PUBLISH / SUBSCRIBE / FETCH / TRACK_STATUS on a FIN/reset of its request
    * stream (draft-18 §3.3.2) — a normal lifecycle end, not a protocol error. Drops
    * the publisher-/subscriber-side request state; no-op if none exists. UNREGISTERS
    * the request's Track Alias from the session registry so a later request may
@@ -4242,11 +5260,13 @@ export class Session {
    * adapter-level concern.
    */
   handleInboundRequestClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     const sub = this.incomingSubscriptions.get(requestId as bigint);
     if (sub?.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-    this.incomingSubscriptions.delete(requestId as bigint);
+    this.removeSubscription(this.incomingSubscriptions, requestId as bigint, 'request-closed');
     this.incomingJoiningLocations.delete(requestId as bigint);
     this.incomingFetches.delete(requestId as bigint);
+    this.incomingTrackStatuses.delete(requestId as bigint);
     // §5.1: the PUBLISH went away before acceptance — discard any staged collision
     // so the local SUBSCRIBE it would have superseded stays alive.
     this.pendingCollisions.delete(requestId as bigint);
@@ -4292,6 +5312,7 @@ export class Session {
     options?: { retainCancellationProvenance?: boolean },
   ): void {
     const retain = options?.retainCancellationProvenance === true;
+    this.requests.end('sent', requestId);
     const sub = this.subscriptions.get(requestId as bigint);
     if (retain) {
       if (sub) this.recordCancellation(requestId, 'subscribe', !sub.isPending);
@@ -4299,28 +5320,46 @@ export class Session {
     }
     if (sub) {
       if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-      this.subscriptions.delete(requestId as bigint);
+      this.removeSubscription(this.subscriptions, requestId as bigint, 'rollback');
       this.subscriptionTracks.delete(requestId as bigint);
     }
     this.fetches.delete(requestId as bigint);
     this.pendingTrackStatuses.delete(requestId as bigint);
-    this.outgoingPublishes.delete(requestId as bigint);
+    this.removeSubscription(this.outgoingPublishes, requestId as bigint, 'rollback');
     this.incomingJoiningLocations.delete(requestId as bigint);
     this.publishedNamespaces.delete(requestId as bigint);
     this.dropPendingUpdatesFor(requestId);
     if (!retain) this.recentlyCancelled.delete(requestId as bigint);
   }
 
+  /** Roll back a proven-unsent request and reclaim its latest allocation. */
+  rollbackUnsentRequest(requestId: bigint): boolean {
+    this.requests.end('sent', requestId, 'unsent');
+    this.rollbackRequest(requestId);
+    return this.requestIdAllocator.releaseUnsent(requestId);
+  }
+
+  /**
+   * Roll back an outbound PUBLISH whose bytes were proven not to leave this
+   * endpoint. Legacy drafts require gap-free Request IDs, so the allocation is
+   * reusable only when no later request was allocated reentrantly.
+   */
+  rollbackUnsentPublish(requestId: bigint): boolean {
+    if (!this.outgoingPublishes.has(requestId as bigint)) return false;
+    return this.rollbackUnsentRequest(requestId);
+  }
+
   handleOutboundRequestClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const sub = this.subscriptions.get(requestId as bigint);
     if (sub) {
       if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-      this.subscriptions.delete(requestId as bigint);
+      this.removeSubscription(this.subscriptions, requestId as bigint, 'request-closed');
       this.subscriptionTracks.delete(requestId as bigint);
     }
     this.fetches.delete(requestId as bigint);
     this.pendingTrackStatuses.delete(requestId as bigint);
-    this.outgoingPublishes.delete(requestId as bigint);
+    this.removeSubscription(this.outgoingPublishes, requestId as bigint, 'request-closed');
     this.incomingJoiningLocations.delete(requestId as bigint);
     this.publishedNamespaces.delete(requestId as bigint);
     // §11.4.1: drop any REQUEST_UPDATE still pending against this gone request.
@@ -4526,7 +5565,17 @@ export class Session {
   private findNamespaceSubscriptionByPrefix(
     namespace: Uint8Array[],
   ): { nsSm: NamespaceStateMachine } | undefined {
+    return this.findNamespaceSubscriptionsByPrefix(namespace, 1)[0];
+  }
+
+  /** Every active outgoing namespace subscription whose prefix matches `namespace` (at most `limit`). */
+  private findNamespaceSubscriptionsByPrefix(
+    namespace: Uint8Array[],
+    limit = Infinity,
+  ): { nsSm: NamespaceStateMachine }[] {
+    const found: { nsSm: NamespaceStateMachine }[] = [];
     for (const nsSm of this.namespaceSubscriptions.values()) {
+      if (found.length >= limit) break;
       if (!nsSm.isActive) continue;
 
       const prefix = nsSm.namespacePrefix;
@@ -4542,9 +5591,9 @@ export class Session {
         if (!matches) break;
       }
 
-      if (matches) return { nsSm };
+      if (matches) found.push({ nsSm });
     }
-    return undefined;
+    return found;
   }
 
   // ─── Publisher-Side Operations ───────────────────────────────────────
@@ -4572,6 +5621,17 @@ export class Session {
       );
     }
 
+    if (sub.isPublishInitiated) {
+      // PUBLISH_OK / REQUEST_OK is the subscriber's Forward-State authority.
+      // Reject local misuse before sendSubscribeOk() establishes the state
+      // machine or installs any alias authority.
+      this.assertLocalForwardParameter(options.parameters, 'PUBLISH acceptance');
+      if (isDraft22(this._draftVersion)) {
+        const error = this.validateMessageParams(options.parameters ?? new Map(), 'PUBLISH_OK');
+        if (error) throw new SessionError(error.reason, 'INVALID_STATE');
+      }
+    }
+
     // Validate ALL misuse up-front, BEFORE any state mutation: draft-14/16 Track
     // Properties, and Track Properties on a PUBLISH acceptance (which is a
     // REQUEST_OK / PUBLISH_OK, not a SUBSCRIBE_OK — §10.10). sendSubscribeOk()
@@ -4583,6 +5643,12 @@ export class Session {
         'Track Properties are not valid on a PUBLISH acceptance (only SUBSCRIBE_OK / TRACK_STATUS_OK / FETCH_OK)',
         'INVALID_STATE',
       );
+    }
+
+    if (!sub.isPublishInitiated && isDraft22(this._draftVersion)) {
+      this.assertPublisherAliasAvailable(trackAlias, sub.trackNamespace!, sub.trackName!);
+      const error = this.validateMessageParams(options.parameters ?? new Map(), 'SUBSCRIBE_OK');
+      if (error) throw new SessionError(error.reason, 'INVALID_STATE');
     }
 
     sub.sendSubscribeOk(trackAlias);
@@ -4597,30 +5663,45 @@ export class Session {
       // If the cancellation itself forced a session close (superseded-set at
       // capacity), return ONLY the close — do NOT also append an acceptance.
       if (preActions.some((a) => a.type === 'close_connection')) return preActions;
-      // WE are the subscriber accepting this PUBLISH: our response parameters
-      // (FORWARD, SUBSCRIPTION_FILTER, priorities, timeouts) define the
-      // subscription state on BOTH ends — apply FORWARD locally too, so the
-      // joining gates here agree with what the acceptance communicates.
-      const acceptFwd = options.parameters?.get(MessageParam.FORWARD)?.[0];
-      if (typeof acceptFwd === 'bigint') {
-        sub.updateForwardState(acceptFwd === 0n ? ForwardState.PAUSED : ForwardState.ACTIVE);
+      let responseParameters: Parameters;
+      if (isRequestStreamDraft(this._draftVersion)) {
+        responseParameters = options.parameters ?? new Map();
+      } else {
+        // Draft-14/16 §9.14: derived initial-state fields first, with caller-
+        // supplied response parameters taking precedence.
+        responseParameters = this.buildPublishOkParamsFromPublish(sub.publishParameters);
+        for (const [key, values] of options.parameters ?? new Map()) {
+          responseParameters.set(key, values);
+        }
       }
-      if (this._draftVersion === 18) {
+
+      // Apply the exact value communicated on the wire, including the default
+      // of 1 when FORWARD is absent, so the two endpoints cannot disagree.
+      const acceptFwd = responseParameters.get(MessageParam.FORWARD)?.[0];
+      if (!isDraft22(this._draftVersion)) {
+        sub.updateForwardState(
+          typeof acceptFwd === 'bigint' && acceptFwd === 0n
+            ? ForwardState.PAUSED
+            : ForwardState.ACTIVE,
+        );
+      }
+
+      if (isRequestStreamDraft(this._draftVersion)) {
         // draft-18 §10.10: PUBLISH_OK is REQUEST_OK shorthand (wire 0x07, no
         // Request ID); the I/O layer writes it on the inbound PUBLISH request
         // stream, not the control stream. Caller-supplied response parameters
         // ride it verbatim.
-        const requestOk: RequestOk = { type: 'REQUEST_OK', requestId, parameters: options.parameters ?? new Map() };
+        const requestOk: RequestOk = {
+          type: 'REQUEST_OK',
+          requestId,
+          parameters: responseParameters,
+        };
         return [...preActions, this.sendControl(requestOk)];
       }
-      // Draft-14/16 §9.14: respond with PUBLISH_OK — derived initial-state
-      // fields first, caller-supplied response parameters taking precedence.
-      const params = this.buildPublishOkParamsFromPublish(sub.publishParameters);
-      for (const [k, v] of options.parameters ?? new Map()) params.set(k, v);
       const publishOk: PublishOk = {
         type: 'PUBLISH_OK',
         requestId,
-        parameters: params,
+        parameters: responseParameters,
       };
       return [...preActions, this.sendControl(publishOk)];
     }
@@ -4630,6 +5711,15 @@ export class Session {
     // any Joining FETCH while the subscription is active.
     const communicated = this.extractLargestObjectParam(options.parameters);
     if (communicated) this.incomingJoiningLocations.set(requestId as bigint, communicated);
+
+    if (isDraft22(this._draftVersion)) {
+      sub.publisherGroupOrder = trackProperties.get(0x22n)?.[0] === 2n ? 'descending' : 'ascending';
+    }
+    // d14 §9.7 / d16 §9.9 / d18 §5.1.2: publisher sends stay inside the requested range.
+    sub.locationWindow = subscriptionWindow(
+      sub.currentFilter === undefined ? undefined : decodeSubscriptionFilter(sub.currentFilter, this._draftVersion),
+      communicated ?? undefined, this._draftVersion,
+    );
 
     const subscribeOk: SubscribeOk = {
       type: 'SUBSCRIBE_OK',
@@ -4673,7 +5763,7 @@ export class Session {
     // incoming subscription state (bounded; a peer cannot grow the map with valid
     // unique requests the application rejects). The adapter's stream teardown seals
     // the context, so its later close callback will not run this cleanup.
-    this.incomingSubscriptions.delete(requestId as bigint);
+    this.removeSubscription(this.incomingSubscriptions, requestId as bigint, 'request-error');
     this.incomingJoiningLocations.delete(requestId as bigint);
 
     // PUBLISH-initiated subscriptions respond with a publish-rejection message:
@@ -4703,23 +5793,30 @@ export class Session {
    * routing immediately and installs a bounded early-discard guard for any late
    * streams — it does NOT retain routing indefinitely.
    */
-  handleInboundPublishDone(requestId: bigint): SessionOutboundAction[] {
+  handleInboundPublishDone(requestId: bigint, statusCode?: bigint): SessionOutboundAction[] {
+    this.requests.publishDone('received', requestId, statusCode, this._draftVersion);
     const sub = this.incomingSubscriptions.get(requestId as bigint);
-    if (!sub) {
+    if (!sub || !sub.isPublishInitiated) {
       return this.closeWithError(
         SessionErrorCode.INVALID_REQUEST_ID,
         `Unknown PUBLISH ${requestId} for PUBLISH_DONE`,
       );
     }
+    const pending = sub.isPending;
+    if (pending) sub.sendRequestError(0n, 'Publication ended before acceptance');
+    else sub.sendPublishDone(varint(0n), 'Publication ended');
+    this.dropPendingUpdatesFor(requestId);
     // Release the publisher-chosen Track Alias from the session registry so a
     // later PUBLISH may reuse it (the I/O layer keeps its own bounded tombstone
     // to discard late streams — that is a separate, adapter-level concern).
     if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
-    this.incomingSubscriptions.delete(requestId as bigint);
+    this.removeSubscription(this.incomingSubscriptions, requestId as bigint, 'publish-done');
     this.incomingJoiningLocations.delete(requestId as bigint);
     // §5.1: PUBLISH ended before acceptance — discard any staged collision.
     this.pendingCollisions.delete(requestId as bigint);
-    return [];
+    // d16 §5.1: a pending PUBLISH still requires exactly one response.
+    return pending && this._draftVersion === 16
+      ? [this.sendControl({ type: 'REQUEST_ERROR', requestId, errorCode: varint(0n), retryInterval: varint(0n), errorReason: 'Publication ended before acceptance' })] : [];
   }
 
   /**
@@ -4733,12 +5830,17 @@ export class Session {
     existingRequestId: bigint,
     options: RequestUpdateOptions = {},
   ): RequestResult {
+    this.assertEstablishedOrDraining('updateIncomingSubscription');
     const sub = this.incomingSubscriptions.get(existingRequestId as bigint);
     if (!sub) {
       throw new SessionError(
         `Unknown incoming subscription ${existingRequestId} for REQUEST_UPDATE`,
         'INVALID_STATE',
       );
+    }
+    if (!sub.isPublishInitiated || options.trackNamespacePrefix !== undefined
+        || (this._draftVersion === 16 && options.subgroupDeliveryTimeout !== undefined)) {
+      throw new SessionError('Invalid incoming publication update', 'INVALID_STATE');
     }
     if (sub.state !== 'established') {
       throw new SessionError(
@@ -4747,10 +5849,25 @@ export class Session {
       );
     }
 
+    const requestedForward = this.normalizeLocalForwardState(options.forward, 'REQUEST_UPDATE');
+    if (options.fill !== undefined && !isDraft22(this._draftVersion)) {
+      throw new RangeError(`FILL_PARAMETERS needs draft 22; this session speaks draft ${this._draftVersion}`);
+    }
+    if (isDraft22(this._draftVersion) && this._peerMaxRequestUpdates > 0n) {
+      const pending = [...this.pendingUpdates.values()].filter((p) => p.existingRequestId === existingRequestId).length;
+      if (BigInt(pending) >= this._peerMaxRequestUpdates) throw new SessionError('MAX_REQUEST_UPDATES exceeded', 'INVALID_STATE');
+    }
+    const filterBytes = options.subscriptionFilter === undefined ? undefined : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
+    const fillBytes = options.fill === undefined ? undefined : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
+    const parameters = authorizationParameters(options);
     const requestId = this.requestIdAllocator.allocate();
-    const parameters: Parameters = new Map();
-    if (options.forward !== undefined) {
-      parameters.set(MessageParam.FORWARD, [varint(BigInt(options.forward))]);
+    if (filterBytes !== undefined) parameters.set(MessageParam.SUBSCRIPTION_FILTER, [filterBytes]);
+    if (fillBytes !== undefined) {
+      parameters.set(FILL_PARAMETERS, [fillBytes]);
+      this.registerFillRequest(requestId, sub, options.fill!, options.subscriptionFilter);
+    }
+    if (requestedForward !== undefined) {
+      parameters.set(MessageParam.FORWARD, [varint(BigInt(requestedForward))]);
     }
     if (options.subscriberPriority !== undefined) {
       parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
@@ -4766,8 +5883,10 @@ export class Session {
     // Stage ALL changes on the pending record — applied on REQUEST_OK, never at send.
     this.pendingUpdates.set(requestId as bigint, {
       existingRequestId,
-      ...(options.forward !== undefined
-        ? { forward: options.forward ? ForwardState.ACTIVE : ForwardState.PAUSED }
+      ...(filterBytes !== undefined ? { subscriptionFilter: filterBytes } : {}),
+      ...(options.subscriberPriority !== undefined ? { subscriberPriority: options.subscriberPriority } : {}),
+      ...(requestedForward !== undefined
+        ? { forward: requestedForward }
         : {}),
       ...(options.objectDeliveryTimeout !== undefined
         ? { objectDeliveryTimeoutMs: Number(options.objectDeliveryTimeout) }
@@ -4802,8 +5921,8 @@ export class Session {
     sub.sendPublishDone(statusCode, errorReason);
     // §10.11: DONE terminates the subscription — reclaim publisher-side state
     // (a duplicate publishDone for the same request then throws Unknown).
-    this.outgoingPublishes.delete(requestId as bigint);
-    this.incomingSubscriptions.delete(requestId as bigint);
+    this.removeSubscription(this.outgoingPublishes, requestId as bigint, 'publish-done');
+    this.removeSubscription(this.incomingSubscriptions, requestId as bigint, 'publish-done');
     this.incomingJoiningLocations.delete(requestId as bigint);
 
     const publishDoneMsg: PublishDone = {
@@ -4826,7 +5945,8 @@ export class Session {
 
   /**
    * Accept an incoming fetch request.
-   * Sends FETCH_OK and transitions the fetch to TRANSFERRING.
+   * Omitting response metadata promises the known requested coverage. A shorter
+   * actual end, or an unresolved joining range, requires explicit metadata.
    * @see draft-ietf-moq-transport-16 §9.17
    */
   acceptFetch(requestId: bigint, options: FetchAcceptOptions = {}): SessionOutboundAction[] {
@@ -4838,25 +5958,61 @@ export class Session {
       );
     }
 
+    if (isDraft23(this._draftVersion) && (options.endOfTrack ?? 0) !== 0) {
+      // draft-23 §11.4.2.2: End Of Track moved to the data stream. Refuse it
+      // rather than drop it, so the fetcher still learns where the Track ends.
+      throw new SessionError(
+        'draft 23 has no End Of Track in the FETCH response; send an End of Track marker on the data stream (sendFetchEndMarker)',
+        'INVALID_STATE',
+      );
+    }
+    // Draft 23 §3.2: report Largest Object when it lies in the requested range.
+    if (isDraft23(this._draftVersion) && options.largestObject === undefined
+      && !options.parameters?.has(MessageParam.LARGEST_OBJECT as bigint)) {
+      const largestObject = this.fetchLargestLocationProvider?.(requestId);
+      if (largestObject === null) {
+        return this.rejectFetch(requestId, RequestErrorCode.INVALID_RANGE, 'No Objects published for this track');
+      }
+      if (largestObject != null) options = { ...options, largestObject };
+    }
     const trackProperties = this.resolveTrackProperties(options.trackProperties, 'FETCH_OK');
+    let endLocation = options.endLocation;
+    // draft 23 answers with REQUEST_OK, which carries no End Location.
+    if (endLocation === undefined && !isDraft23(this._draftVersion)) {
+      if (fetch.endGroup === undefined) {
+        throw new SessionError('FETCH response End Location is required until the joining range is resolved', 'INVALID_STATE');
+      }
+      endLocation = isDraft22(this._draftVersion) ? requestedFetchEnd(fetch)!
+        : { group: fetch.endGroup, object: fetch.endObject ?? 0n };
+    }
 
+    const response: FetchOk | RequestOk = isDraft23(this._draftVersion)
+      ? {
+        // draft-23 §9.3: a FETCH is answered with REQUEST_OK. End Of Track moves to
+        // the data stream (an End of Track marker, §11.4.2.2).
+        type: 'REQUEST_OK',
+        requestId,
+        parameters: fetchOkParameters23(fetch, options),
+        trackProperties,
+      }
+      : {
+        type: 'FETCH_OK',
+        requestId,
+        endOfTrack: options.endOfTrack ?? 0,
+        endLocation: endLocation!,
+        parameters: options.parameters ?? new Map(),
+        trackProperties,
+      };
+
+    // Validate all response metadata before committing the response state (§3.2).
     fetch.sendFetchOk();
-
-    const fetchOk: FetchOk = {
-      type: 'FETCH_OK',
-      requestId,
-      endOfTrack: options.endOfTrack ?? 0,
-      endLocation: options.endLocation ?? { group: 0n, object: 0n },
-      parameters: options.parameters ?? new Map(),
-      trackProperties,
-    };
 
     // §10.13: the response stream may have closed BEFORE this FETCH_OK. If so, both
     // are now done — reclaim the served fetch; otherwise keep it (reclaimServedFetch
     // reclaims when the data stream later closes).
     if (fetch.isPublisherComplete) this.incomingFetches.delete(requestId as bigint);
 
-    return [this.sendControl(fetchOk)];
+    return [this.sendControl(response)];
   }
 
   /**
@@ -4905,6 +6061,9 @@ export class Session {
    */
   close(error?: Varint, reason?: string): SessionOutboundAction[] {
     this._state = SessionState.CLOSED;
+    this.requests.close();
+    this.retainClosedSubscriptions();
+    this.fillRequests.clear();
 
     const closeAction: CloseConnectionAction = {
       type: 'close_connection',
@@ -4926,6 +6085,9 @@ export class Session {
    */
   handleTransportClosed(): void {
     this._state = SessionState.CLOSED;
+    this.requests.close();
+    this.retainClosedSubscriptions();
+    this.fillRequests.clear();
   }
 
   /**
@@ -4934,6 +6096,9 @@ export class Session {
    */
   private closeWithError(error: Varint, reason: string): SessionOutboundAction[] {
     this._state = SessionState.CLOSED;
+    this.requests.close();
+    this.retainClosedSubscriptions();
+    this.fillRequests.clear();
 
     return [{
       type: 'close_connection',
@@ -5002,7 +6167,7 @@ export class Session {
     requestId: bigint,
     replenish: SessionOutboundAction[] | undefined,
   ): SessionOutboundAction[] | undefined {
-    if (this._draftVersion !== 18) return undefined;
+    if (!isRequestStreamDraft(this._draftVersion)) return undefined;
     const isDot = isReservedDotNamespace(namespace);
     if (!isDot && !isReservedSessionNamespace(namespace)) return undefined;
     const errorMsg: RequestErrorMsg = {
@@ -5032,7 +6197,7 @@ export class Session {
     const combined = [...prefix, ...suffix];
     try {
       // §2.4.1: draft-18 permits a zero-field full namespace; draft-14/16 do not.
-      validateTrackNamespace(combined, { allowEmpty: this._draftVersion === 18 });
+      validateTrackNamespace(combined, { allowEmpty: isRequestStreamDraft(this._draftVersion) });
     } catch (e) {
       return this.closeWithError(
         SessionErrorCode.PROTOCOL_VIOLATION,
@@ -5043,6 +6208,7 @@ export class Session {
   }
 
   private sendControl(message: ControlMessage): SendControlAction {
+    this.requests.message(message, 'sent', this._draftVersion);
     return {
       type: 'send_control',
       message,
@@ -5063,22 +6229,63 @@ export class Session {
       return true;
     }
 
-    const table = this._draftVersion === 18
-      ? VALID_PARAMS_FOR_MESSAGE_TYPE_18
-      : VALID_PARAMS_FOR_MESSAGE_TYPE;
+    const table = isDraft23(this._draftVersion)
+      ? VALID_PARAMS_FOR_MESSAGE_TYPE_23
+      : isDraft22(this._draftVersion)
+      ? VALID_PARAMS_FOR_MESSAGE_TYPE_22
+      : isRequestStreamDraft(this._draftVersion)
+        ? VALID_PARAMS_FOR_MESSAGE_TYPE_18
+        : VALID_PARAMS_FOR_MESSAGE_TYPE;
     return table.get(key as bigint)?.has(messageType) ?? false;
   }
 
+  /** We advertise the default MAX_FILTER_RANGES=0; never silently ignore a filter. */
+  private rejectUnsupportedRangeFilters(requestId: bigint, params: Parameters): SessionOutboundAction[] | undefined {
+    if (!isDraft22(this._draftVersion)) return undefined;
+    const nested = params.get(FILL_PARAMETERS)?.[0];
+    const fill = nested instanceof Uint8Array ? decodeFillParameters(nested).parameters : undefined;
+    if (![...RANGE_FILTER_PARAMS_22].some((type) => params.has(type) || fill?.has(type))) return undefined;
+    return [this.sendControl({ type: 'REQUEST_ERROR', requestId, errorCode: varint(0x36n),
+      retryInterval: varint(0n), errorReason: 'Range filters exceed MAX_FILTER_RANGES=0 (9.1.6)',
+    })];
+  }
+
   /**
-   * Validate message parameters: check for unknown types, invalid duplicates, and value constraints.
-   * AUTHORIZATION_TOKEN may repeat (§9.2.2.1), other known types must be unique.
-   * Parameters not valid for the given message type are ignored per §9.2.2.
-   * @see draft-ietf-moq-transport-16 §9.2
-   * @returns Error with code and reason if validation fails, undefined if valid
+   * draft-23 §3.2: a FETCH whose Location Filter is relative to the Largest
+   * Object gets REQUEST_ERROR INVALID_RANGE. Draft 22 leaves such a filter for
+   * the receiver to resolve.
+   */
+  private rejectRelativeFetchFilter(msg: Fetch, replenish?: SessionOutboundAction[]): SessionOutboundAction[] | undefined {
+    if (!isDraft23(this._draftVersion)) return undefined;
+    const filter = msg.parameters.get(MessageParam.SUBSCRIPTION_FILTER as bigint)?.[0];
+    if (!(filter instanceof Uint8Array) || !isRelativeLocationFilter(filter)) return undefined;
+    return [this.sendControl({ type: 'REQUEST_ERROR', requestId: msg.requestId,
+      errorCode: RequestErrorCode.INVALID_RANGE, retryInterval: varint(0n),
+      errorReason: 'A FETCH Location Filter cannot be relative to the Largest Object (3.2)',
+      requestKind: 'FETCH',
+    }), ...(replenish ?? [])];
+  }
+
+  /**
+   * Validate parameter scope, multiplicity, and values using the selected draft.
+   * Draft 23 closes with INVALID_PARAMETER where earlier drafts use
+   * PROTOCOL_VIOLATION (§9.19, §9.19.1).
    */
   private validateMessageParams(params: Parameters, messageType: string): { error: Varint; reason: string } | undefined {
-    const isDraft18 = this._draftVersion === 18;
-    const knownParams = isDraft18 ? KNOWN_MESSAGE_PARAMS_18 : KNOWN_MESSAGE_PARAMS;
+    const error = this.validateMessageParamsForDraft(params, messageType);
+    if (error && isDraft23(this._draftVersion) && error.error === SessionErrorCode.PROTOCOL_VIOLATION) {
+      return { error: SessionErrorCode.INVALID_PARAMETER, reason: error.reason };
+    }
+    return error;
+  }
+
+  private validateMessageParamsForDraft(params: Parameters, messageType: string): { error: Varint; reason: string } | undefined {
+    const isDraft18 = isRequestStreamDraft(this._draftVersion);
+    const knownParams = isDraft23(this._draftVersion)
+      ? KNOWN_MESSAGE_PARAMS_23
+      : isDraft22(this._draftVersion)
+      ? KNOWN_MESSAGE_PARAMS_22
+      : isDraft18 ? KNOWN_MESSAGE_PARAMS_18 : KNOWN_MESSAGE_PARAMS;
     for (const [key, values] of params) {
       // §9.2: Unknown message parameters are a protocol violation (draft-16/18).
       // Draft-14: ignore unknown params — different param sets between versions.
@@ -5101,7 +6308,9 @@ export class Session {
 
       // §9.2.2.1: AUTHORIZATION_TOKEN may appear multiple times
       // All other known message parameters must be unique
-      if (key !== MessageParam.AUTHORIZATION_TOKEN && values.length > 1) {
+      // draft-22 §3.3.2: Range Filters may repeat (one per SetID / Property Type).
+      if (key !== MessageParam.AUTHORIZATION_TOKEN && values.length > 1
+          && !(isDraft22(this._draftVersion) && RANGE_FILTER_PARAMS_22.has(key as bigint))) {
         return { error: SessionErrorCode.PROTOCOL_VIOLATION, reason: `Duplicate message parameter type: ${key}` };
       }
 
@@ -5121,6 +6330,33 @@ export class Session {
     return undefined;
   }
 
+  /** Validate a locally-authored binary FORWARD parameter before side effects. */
+  private assertLocalForwardParameter(params: Parameters | undefined, context: string): void {
+    const values = params?.get(MessageParam.FORWARD);
+    if (values === undefined) return;
+    if (values.length !== 1 || typeof values[0] !== 'bigint'
+        || (values[0] !== 0n && values[0] !== 1n)) {
+      throw new SessionError(
+        `${context}: FORWARD must be exactly one value, 0 or 1`,
+        'INVALID_STATE',
+      );
+    }
+  }
+
+  /** Normalize a locally-authored Forward State before allocating request state. */
+  private normalizeLocalForwardState(
+    forward: unknown,
+    context: string,
+  ): ForwardStateValue | undefined {
+    if (forward === undefined) return undefined;
+    if (forward === false || forward === ForwardState.PAUSED) return ForwardState.PAUSED;
+    if (forward === true || forward === ForwardState.ACTIVE) return ForwardState.ACTIVE;
+    throw new SessionError(
+      `${context}: Forward State must be 0 or 1`,
+      'INVALID_STATE',
+    );
+  }
+
   /**
    * Validate individual parameter value constraints.
    * Even-type parameters are varints — checked for value constraints (§9.2.2).
@@ -5132,6 +6368,11 @@ export class Session {
     // Even-type parameters: varint value constraint checks → PROTOCOL_VIOLATION
     if (typeof value === 'bigint') {
       switch (key) {
+        case 0x35n:
+          if (isDraft22(this._draftVersion) && value !== 0n && value !== 1n) {
+            return { error: SessionErrorCode.PROTOCOL_VIOLATION, reason: `INCLUDE_PROPERTIES must be 0 or 1, got ${value}` };
+          }
+          break;
         // DELIVERY_TIMEOUT (0x02). draft-16 §9.2.2.2: MUST be > 0. draft-14 allows
         // 0; draft-18 §10.2.4 renames it OBJECT_DELIVERY_TIMEOUT where 0 means
         // "no timeout" (and SUBGROUP_DELIVERY_TIMEOUT 0x06 is unconstrained) — so
@@ -5181,6 +6422,14 @@ export class Session {
     // a typed Location for LARGEST_OBJECT, which is valid by construction.
     if (value instanceof Uint8Array) {
       switch (key) {
+        case FILL_PARAMETERS:
+          if (isDraft22(this._draftVersion)) {
+            try { decodeFillParameters(value); }
+            catch (err) {
+              return { error: SessionErrorCode.PROTOCOL_VIOLATION, reason: `Invalid FILL_PARAMETERS: ${String(err)}` };
+            }
+          }
+          break;
         // §9.2.2.7: LARGEST_OBJECT is a Location structure (two varints).
         case MessageParam.LARGEST_OBJECT:
           return this.validateLargestObject(value);
@@ -5258,7 +6507,7 @@ export class Session {
       // scope depends on WHICH request it answers, which is only known once the
       // request stream is resolved — so defer to handleRequestOk. (draft-14/16
       // REQUEST_OK keeps the by-type scope here.)
-      if (this._draftVersion === 18 && msg.type === 'REQUEST_OK') {
+      if (isRequestStreamDraft(this._draftVersion) && msg.type === 'REQUEST_OK') {
         return undefined;
       }
       return this.validateMessageParams(msg.parameters, msg.type);

@@ -149,9 +149,9 @@ static int test_interleaved_fragment_rejected(const char *path,
 
         moq_cmaf_init_info_t init_info;
         moq_cmaf_init_info_init(&init_info);
-        CHECK(moq_cmaf_parse_init(
+        CHECK(moq_cmaf_parse_init_sized(
                   (moq_bytes_t){slot->init.data, slot->init.len},
-                  &init_info) == MOQ_OK);
+                  &init_info, sizeof(init_info)) == MOQ_OK);
         moq_cmaf_object_report_t report;
         moq_cmaf_object_report_init(&report);
         CHECK(moq_cmaf_validate_object(&init_info, bytes, &report) ==
@@ -265,8 +265,8 @@ int main(int argc, char **argv)
 
         moq_cmaf_init_info_t info;
         moq_cmaf_init_info_init(&info);
-        CHECK(moq_cmaf_parse_init(
-                  (moq_bytes_t){slot->init.data, slot->init.len}, &info) == MOQ_OK);
+        CHECK(moq_cmaf_parse_init_sized(
+                  (moq_bytes_t){slot->init.data, slot->init.len}, &info, sizeof(info)) == MOQ_OK);
         CHECK(info.track_id == slot->track_id);
         CHECK(test_init_has_matching_trex(&slot->init, slot->track_id) == 0);
         CHECK(slot->codec[0] != '\0');
@@ -384,9 +384,9 @@ int main(int argc, char **argv)
 
         moq_cmaf_init_info_t init_info;
         moq_cmaf_init_info_init(&init_info);
-        CHECK(moq_cmaf_parse_init(
+        CHECK(moq_cmaf_parse_init_sized(
                   (moq_bytes_t){slot->init.data, slot->init.len},
-                  &init_info) == MOQ_OK);
+                  &init_info, sizeof(init_info)) == MOQ_OK);
         moq_cmaf_object_report_t report;
         moq_cmaf_object_report_init(&report);
         CHECK(moq_cmaf_validate_object(&init_info, bytes, &report) == MOQ_OK);

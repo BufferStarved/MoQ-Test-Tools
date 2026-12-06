@@ -85,7 +85,7 @@ export const METRIC_PROTOCOL_SUPPORT: Record<string, ProtocolId[]> = {
   // MoQ is absent on purpose: no RTT source is wired for the openmoq
   // publisher (no qlog, relay admin TCP unreachable), so a MoQ network figure
   // would be invented.
-  latency_network_ms: ["srt", "rtmp", "webrtc"],
+  latency_network_ms: ["srt", "rtmp", "webrtc", "moq"],
   // Measured only where the packager stamps a wall clock we can difference
   // (MediaMTX LL-HLS PDT). Zixi HTTP-TS is a measured ~0 by construction;
   // Zixi Fast HLS carries no PDT, so it has no instrument at all.
@@ -182,9 +182,17 @@ export const METRIC_PROTOCOL_SUPPORT: Record<string, ProtocolId[]> = {
   moqx_subscribe_error: ["moq"],
   moqx_publish_namespace_success: ["moq"],
   moqx_publish_done: ["moq"],
+  moqx_fetch_success: ["moq"],
+  moqx_cwnd_blocked: ["moq"],
+  moqx_datagrams_dropped_write: ["moq"],
+  moqx_persistent_congestion: ["moq"],
+  moqx_pto: ["moq"],
+  moqx_object_ack_ms: ["moq"],
+  moqx_quic_rtt_ms: ["moq"],
 
   // Media Health (container/timeline — not transport)
   ts_continuity_counter_errors: ["srt", "rtmp"],
+  inbound_frames_in_error: ["srt", "rtmp", "webrtc"],
   cmaf_seq_gap_count: ["moq"],
   cmaf_tfdt_gap_count: ["moq"],
   cmaf_tfdt_gap_ms: ["moq"],
@@ -196,7 +204,7 @@ export const METRIC_PROTOCOL_SUPPORT: Record<string, ProtocolId[]> = {
   vmaf_score: ["srt", "rtmp", "http", "hls", "dash", "webrtc", "moq"],
   psnr_db: ["srt", "rtmp", "http", "hls", "dash", "webrtc", "moq"],
   ssim: ["srt", "rtmp", "http", "hls", "dash", "webrtc", "moq"],
-  vmaf_score_encoder: ["srt", "rtmp", "http", "hls", "dash", "webrtc", "moq"],
+  vmaf_score_encoder: ["srt", "rtmp", "http", "hls", "dash", "moq"],
   psnr_db_encoder: ["srt", "rtmp", "http", "hls", "dash", "moq"],
   ssim_encoder: ["srt", "rtmp", "http", "hls", "dash", "moq"],
   vmaf_score_ingest: ["srt", "rtmp", "http", "hls", "dash", "moq"],

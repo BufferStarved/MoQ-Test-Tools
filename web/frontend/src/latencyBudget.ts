@@ -53,7 +53,7 @@ export const LATENCY_COMPONENTS: Array<{
     stage: "AU → closed group",
   },
   { key: "latency_publish_ms", label: "Publish", stage: "closed group → ingest" },
-  { key: "latency_network_ms", label: "Network", stage: "one-way path (RTT/2)" },
+  { key: "latency_network_ms", label: "Network", stage: "RTT/2 estimate" },
   { key: "latency_packager_ms", label: "Packager", stage: "ingest → delivery" },
   { key: "latency_player_buffer_ms", label: "Player buffer", stage: "delivery → glass" },
 ];

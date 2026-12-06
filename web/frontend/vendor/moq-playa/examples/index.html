@@ -11,7 +11,7 @@
   </style>
 </head>
 <body>
-  <h1>@moqt examples</h1>
+  <h1>@openmoq examples</h1>
   <p>Each example demonstrates one aspect of the MoQ client stack.</p>
   <p>
     Pass <code>?hash=&lt;hex&gt;</code> with the relay's certificate hash
@@ -24,7 +24,7 @@
   <ul>
     <li>
       <strong><a href="/simple/">Simple (Playa)</a></strong> —
-      Full player with UI controls using <code>@playa/player</code> (~30 lines of player code)
+      Full player with UI controls using <code>@openmoq/playa</code> (~30 lines of player code)
     </li>
     <li>
       <a href="/connect/">Connect + Catalog</a> —
@@ -36,12 +36,8 @@
       and materialize MSF/CMSF catalog state
     </li>
     <li>
-      <a href="/video/">Video Playback</a> —
-      Decode video with WebCodecs, render to canvas (manual wiring, 588 lines)
-    </li>
-    <li>
       <a href="/player/">Player API</a> —
-      Same A/V result using <code>@moqt/player</code> (protocol handled by player, ~250 lines)
+      A/V playback using <code>@openmoq/player</code>, which handles the protocol
     </li>
     <li>
       <strong><a href="/broadcast/">Broadcast</a></strong> —

@@ -17,9 +17,9 @@
  * is included only when {@link BroadcastCatalogParams.audio} is present (a
  * screen capture without audio must not advertise an audio track).
  */
-import { varint, SubgroupIdMode, PublishDoneCode } from '@moqt/transport';
-import type { DraftVersion } from '@moqt/transport';
-import { buildCatalog } from '@moqt/msf';
+import { varint, SubgroupIdMode, PublishDoneCode, isRequestStreamDraft } from '@openmoq/transport';
+import type { DraftVersion } from '@openmoq/transport';
+import { buildCatalog } from '@openmoq/msf';
 
 /** Bound on EACH step of an error-response transaction (the best-effort stream
  *  close and the terminal/rejection write). A write that never settles must not
@@ -120,7 +120,7 @@ export async function acceptCatalogSubscribe(
   requestId: bigint,
   alias: bigint,
   params: BroadcastCatalogParams,
-  wire: { draft: DraftVersion; terminalCloseDeadlineMs?: number },
+  wire: { draft: DraftVersion; terminalCloseDeadlineMs?: number; onObject?: (group: bigint) => void; onCatalog?: (payload: Uint8Array) => void },
 ): Promise<number> {
   // Build BEFORE accepting: a build failure must never leave a subscription
   // ESTABLISHED with nothing to send it. The request is still ANSWERED —
@@ -152,10 +152,12 @@ export async function acceptCatalogSubscribe(
         endOfGroup: true,
         defaultPriority: true,
         subgroupIdMode: SubgroupIdMode.ZERO,
-        ...(wire.draft === 18 ? { firstObject: true } : {}),
+        ...(isRequestStreamDraft(wire.draft) ? { firstObject: true } : {}),
       },
     );
+    wire.onObject?.(catalogGroupId);
     await connection.sendObject(streamId, varint(0), catalogPayload);
+    wire.onCatalog?.(catalogPayload);
     // The clean FIN is part of SUCCESS, not cleanup: without it the receiver
     // cannot tell the catalog group ended, so a FIN failure is a failure — and
     // it is BOUNDED, because a FIN that never settles would otherwise hang

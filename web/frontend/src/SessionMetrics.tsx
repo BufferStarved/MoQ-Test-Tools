@@ -48,6 +48,13 @@ function formatMs(value?: number | null): string {
   return `${Math.round(value)} ms`;
 }
 
+function vmafWhere(computedOn?: string): string {
+  if (computedOn === "local_publish_capture") return "publisher capture vs source, not after the network";
+  if (computedOn === "local_recording") return "MediaMTX recording vs what this leg published";
+  if (computedOn === "webrtc_qp") return "QP stand-in, not libvmaf";
+  return (computedOn || "").replaceAll("_", " ");
+}
+
 function formatNum(value?: number | null, digits = 1, suffix = ""): string {
   if (value == null || !Number.isFinite(value)) {
     return "—";
@@ -501,13 +508,20 @@ export function SessionMetrics({ streams, labels, fromHistory = false }: Session
             return (
               <div key={`q-${result.filename}`} className="scorecard-column">
                 <p className="scorecard-column-title">{displayLabels[index]}</p>
+                {(encoder?.computed_on || ingest?.computed_on) && (
+                  <p className="scorecard-column-title" style={{ fontWeight: 400, opacity: 0.75 }}>
+                    {encoder?.computed_on ? `encode: ${vmafWhere(encoder.computed_on)}` : ""}
+                    {encoder?.computed_on && ingest?.computed_on ? " · " : ""}
+                    {ingest?.computed_on ? `ingest: ${vmafWhere(ingest.computed_on)}` : ""}
+                  </p>
+                )}
                 <ScoreCell
-                  metricKey="vmaf_score"
-                  label="VMAF (encoder)"
+                  metricKey="vmaf_score_encoder"
+                  label="Encode VMAF"
                   value={encoderReal ? formatNum(encoder?.vmaf_score ?? null, 1) : "not scored"}
                 />
                 <ScoreCell
-                  metricKey="vmaf_score"
+                  metricKey="vmaf_score_ingest"
                   label="VMAF (ingest)"
                   value={
                     (result.protocol || "").toLowerCase() === "webrtc"
@@ -577,12 +591,20 @@ export function SessionMetrics({ streams, labels, fromHistory = false }: Session
               <div key={`mh-${result.filename}`} className="scorecard-column">
                 <p className="scorecard-column-title">{displayLabels[index]}</p>
                 {!isMoq && (
-                  <ScoreCell
-                    metricKey="ts_continuity_counter_errors"
-                    label="TS continuity errors"
-                    value={String(avg.ts_continuity_counter_errors ?? "—")}
-                    tone={healthTone(avg.ts_continuity_counter_errors)}
-                  />
+                  <>
+                    <ScoreCell
+                      metricKey="ts_continuity_counter_errors"
+                      label="TS continuity errors"
+                      value={String(avg.ts_continuity_counter_errors ?? "—")}
+                      tone={healthTone(avg.ts_continuity_counter_errors)}
+                    />
+                    <ScoreCell
+                      metricKey="inbound_frames_in_error"
+                      label="Inbound frames in error"
+                      value={String(avg.inbound_frames_in_error ?? "—")}
+                      tone={healthTone(avg.inbound_frames_in_error)}
+                    />
+                  </>
                 )}
                 {isMoq && (
                   <>
@@ -638,7 +660,7 @@ export function SessionMetrics({ streams, labels, fromHistory = false }: Session
                 />
                 <ScoreCell
                   metricKey="fps_stability"
-                  label="FPS stability"
+                  label="Frame-rate variation"
                   value={formatNum(avg.fps_stability ?? null, 4)}
                 />
                 <ScoreCell

@@ -1,8 +1,8 @@
 /**
- * @playa/player — Batteries-included MoQ media player.
+ * @openmoq/playa — Batteries-included MoQ media player.
  *
  * ```ts
- * import { Player } from '@playa/player';
+ * import { Player } from '@openmoq/playa';
  * const player = new Player(container, { url, namespace });
  * await player.load();
  * player.play();
@@ -12,7 +12,9 @@
  */
 
 export { Player } from './player.js';
-export type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState } from './types.js';
+export { catToken, AuthorizationError, PlayerErrorCode } from '@openmoq/player';
+export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation, VideoPlaybackQualityStats, VideoPresentationObservation, AudioSelectionOptions, AudioTimelineReference, MediaSelectionOptions, MediaTimelineAnchor, MediaTimelineReference, PlayerErrorCodeValue } from '@openmoq/player';
+export type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
 export type {
   PlayerEventMap,
   ReadyEvent,
@@ -23,6 +25,8 @@ export type {
   VolumechangeEvent,
   LevelsloadedEvent,
   QualitychangeEvent,
+  AudiochangeEvent,
+  AudiochangefailedEvent,
   StallEvent,
   ErrorEvent,
   StatechangeEvent,

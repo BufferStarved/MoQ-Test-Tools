@@ -55,6 +55,9 @@ class MediaMtxStatsSnapshot:
     pkt_retrans: int = 0
     # Closest stand-in for Zixi TR101 CC errors
     ts_continuity_counter_errors: int = 0
+    # paths_inbound_frames_in_error. A MediaMTX demux failure, not a
+    # TR 101 290 continuity-counter error.
+    inbound_frames_in_error: int = 0
     # Raw totals (for debugging / summary)
     bytes_received: int = 0
     bytes_sent: int = 0
@@ -201,7 +204,7 @@ class MediaMtxStatsPoller:
             self._metric_value(body, "paths_inbound_frames_in_error", path=path)
             or self._metric_value(body, "rtsp_sessions_rtp_packets_in_error", path=path)
         )
-        snap.ts_continuity_counter_errors = frames_err
+        snap.inbound_frames_in_error = frames_err
 
         # SRT conn metrics (filter by path label when present)
         snap.net_rtt_ms = self._metric_value(body, "srt_conns_ms_rtt", path=path)

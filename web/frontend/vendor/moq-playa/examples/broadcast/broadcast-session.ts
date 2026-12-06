@@ -1,3 +1,5 @@
+import { RequestError, RequestError18, RequestError22, RequestError23 } from '@openmoq/transport';
+import { publicationState, type PublicationConnection } from '../shared/publication-state.js';
 /**
  * One broadcast generation, session-local and DOM-free.
  *
@@ -15,9 +17,10 @@ import { MediaPublisher } from './media-publisher.js';
 import type { MediaPublishConnection, MediaPublisherOptions } from './media-publisher.js';
 
 /** The subset of MoqtConnection a broadcast generation uses. */
-export interface BroadcastSessionConnection extends MediaPublishConnection {
+export interface BroadcastSessionConnection extends MediaPublishConnection, PublicationConnection {
   acceptSubscribe(requestId: unknown, alias: unknown): Promise<void>;
   rejectSubscribe(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
+  rejectFetch(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
   /** Terminal for a subscription accepted but not servable (catalog transaction). */
   publishDone(requestId: unknown, statusCode: unknown, reason: string): Promise<void>;
   close(): Promise<void>;
@@ -51,12 +54,14 @@ const POST_CLOSE_DEADLINE_MS = 250;
 
 export class BroadcastSession {
   readonly publisher: MediaPublisher;
+  publishedCatalog: Uint8Array | undefined;
   private readonly connection: BroadcastSessionConnection;
   private readonly opts: BroadcastSessionOptions;
   private readonly wrapInt: (n: bigint) => unknown;
   /** Per-generation alias space — a restart starts a fresh allocator. */
   private nextAlias = 1n;
   private retired = false;
+  private readonly mediaSubscriptions = new Map<'video' | 'audio', { requestId: bigint; alias: bigint }>();
   /** Session-owned in-flight work (catalog publication) that shutdown()
    *  must account for. */
   private readonly pendingWork = new Set<Promise<void>>();
@@ -69,9 +74,26 @@ export class BroadcastSession {
       assertPositiveFinite(opts.shutdownGraceMs, 'shutdownGraceMs');
     }
     this.connection = connection;
+    publicationState(connection);
     this.opts = opts;
     this.wrapInt = opts.publisher.wrapInt;
-    this.publisher = new MediaPublisher(connection, opts.publisher);
+    // The catalog's codecs ride as the LOC-05 Codec String unless the caller set them.
+    this.publisher = new MediaPublisher(connection, {
+      ...opts.publisher,
+      onObject: (alias, group, object) => publicationState(connection).sent(alias, group, object),
+      codecStrings: {
+        video: opts.catalog.videoCodec,
+        ...(opts.catalog.audio ? { audio: 'opus' } : {}),
+        ...opts.publisher.codecStrings,
+      },
+    });
+  }
+
+  /** d22 §3.2: every FETCH needs a response; this publisher retains no history. */
+  handleFetch(requestId: bigint): void {
+    const codes = { 14: RequestError, 16: RequestError, 18: RequestError18, 22: RequestError22, 23: RequestError23 };
+    void this.connection.rejectFetch(this.wrapInt(requestId), codes[this.opts.publisher.draft].NOT_SUPPORTED, 'FETCH is not supported')
+      .catch(error => this.safeLog(`Failed to reject FETCH: ${(error as Error)?.message ?? error}`));
   }
 
   /**
@@ -90,44 +112,57 @@ export class BroadcastSession {
       this.safeLog(`Failed to serve "${trackName}" subscription: ${(err as Error)?.message ?? err}`);
     };
 
+    if (trackName === 'catalog' || trackName === 'video' || trackName === 'audio') publicationState(this.connection).bind(requestId, alias);
     if (trackName === 'catalog') {
       // Catalog publication is SESSION-OWNED work: tracked so shutdown()
       // accounts for it; the retired-guard keeps a stale completion from
       // touching a replacement generation's UI.
       const work = acceptCatalogSubscribe(
-        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft })
+        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onCatalog: payload => { this.publishedCatalog = payload; }, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
         .then((bytes) => {
           this.safeLog(`Catalog published (${bytes} bytes)`);
           if (!this.retired) this.opts.onCatalogPublished?.(bytes);
         })
         .catch(report);
       this.trackWork(work);
-    } else if (trackName === 'video') {
-      this.connection.acceptSubscribe(this.wrapInt(requestId), this.wrapInt(alias))
-        .then(() => {
-          if (this.retired) return; // never arm a retired generation's publisher
-          this.publisher.setVideoAlias(alias);
-          this.safeLog(`Accepted video subscription`);
-        })
-        .catch(report);
-    } else if (trackName === 'audio') {
-      if (!this.opts.catalog.audio) {
+    } else if (trackName === 'video' || trackName === 'audio') {
+      if (trackName === 'audio' && !this.opts.catalog.audio) {
         // The capture has no audio track — the catalog does not advertise
         // one, and a subscription for it cannot ever be served.
         this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n), 'No audio in this broadcast')
           .catch(report);
         return;
       }
+      const previous = this.mediaSubscriptions.get(trackName);
+      if (previous) this.handleSubscribeClosed(previous.requestId);
+      const subscription = { requestId, alias };
+      this.mediaSubscriptions.set(trackName, subscription);
       this.connection.acceptSubscribe(this.wrapInt(requestId), this.wrapInt(alias))
         .then(() => {
-          if (this.retired) return;
-          this.publisher.setAudioAlias(alias);
-          this.safeLog(`Accepted audio subscription`);
+          if (this.retired || this.mediaSubscriptions.get(trackName) !== subscription) return;
+          if (trackName === 'video') this.publisher.setVideoAlias(alias);
+          else this.publisher.setAudioAlias(alias);
+          this.safeLog(`Accepted ${trackName} subscription`);
         })
-        .catch(report);
+        .catch((err) => {
+          if (this.mediaSubscriptions.get(trackName) !== subscription) return;
+          this.handleSubscribeClosed(requestId);
+          report(err);
+        });
     } else {
       this.connection.rejectSubscribe(this.wrapInt(requestId), this.wrapInt(0n), `Unknown track: ${trackName}`)
         .catch(report);
+    }
+  }
+
+  /** §5.1.1: stop queued publication for the cancelled request; the adapter resets its streams. */
+  handleSubscribeClosed(requestId: bigint): void {
+    publicationState(this.connection).remove(requestId);
+    for (const [track, subscription] of this.mediaSubscriptions) {
+      if (subscription.requestId !== requestId) continue;
+      this.mediaSubscriptions.delete(track);
+      if (track === 'video') this.publisher.clearVideoAlias(subscription.alias);
+      else this.publisher.clearAudioAlias(subscription.alias);
     }
   }
 
@@ -138,6 +173,8 @@ export class BroadcastSession {
   handleClose(error?: number, reason?: string): void {
     if (this.retired) return;
     this.retired = true;
+    publicationState(this.connection).retire();
+    this.mediaSubscriptions.clear();
     this.publisher.retire();
     this.opts.onSessionClosed?.(error, reason);
   }
@@ -186,6 +223,8 @@ export class BroadcastSession {
 
   private async runShutdown(): Promise<void> {
     this.retired = true;
+    publicationState(this.connection).retire();
+    this.mediaSubscriptions.clear();
     this.publisher.retire();
 
     // Every stage below is CONTAINED and BOUNDED: shutdown resolves even if

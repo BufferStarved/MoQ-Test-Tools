@@ -77,8 +77,7 @@ Unsupported cells show **Not available with protocol X** rather than fake zeros.
 VMAF / PSNR / SSIM are no longer a standalone “Video Quality” tab — they're split across the two
 pipeline stages that can each introduce quality loss: **Encode** charts the encoder-side score
 (`vmaf_score_encoder`/etc., against the encoder's own capture) and **Ingest** charts the ingest-side
-score (`vmaf_score_ingest`/etc., against the post-network recording). Comparing the two isolates
-network/transport quality loss from encode-time loss.
+score (`vmaf_score_ingest`/etc.). A Zixi TS record or a post-relay fMP4 is after the network. A shared encode scores the recording against that leg's encoder capture, because the recording starts mid-source. Local MoQ has no second recorder: `computed_on=local_publish_capture` is the publisher capture versus the source file, not post-network quality. Read `computed_on` before comparing legs.
 
 ### 4. End-to-end latency across protocols
 
@@ -98,6 +97,12 @@ Assumptions: Zixi timelines are encode-anchored; LL-HLS needs PROGRAM-DATE-TIME;
 CaptureTimestamps uses buffer lead. Browser and publisher clocks should be roughly NTP-aligned.
 Values outside 0–120s are dropped as invalid.
 
+When Playa reports `videoPresentationObservation.encodeToPresentationMs` (a finite value in
+0–120000 ms), that wallclock replaces the estimator for the sample and is also stored as
+`playback_encode_to_glass_ms`. `captureTimestampAgeMs` is stored as `playback_capture_age_ms`
+and is not glass delay — Playa says it is not synchronized end-to-end latency. A null
+observation leaves the estimator in place.
+
 **How to compare protocols:** run legs in parallel (or back-to-back with the same media), keep playback open during the encode, and compare the **`e2e_latency_ms`** series (and summary average) under **Browser playback**. Pair with TTFF, stall count, and **`playback_buffer_sec`** (seconds buffered ahead of the playhead) for a fuller viewer story.
 
 A future upgrade is SEI / wall-clock timestamps in the bitstream for true glass-to-glass without clock skew.
@@ -116,8 +121,8 @@ capture ──encode──> muxed ──cmaf_group──> publish ──network�
 |--------|-------|--------|
 | `latency_encode_ms` | capture → AU | Encoder pipeline offset + sustained lag. GOP-close wait is **not** here |
 | `latency_segmentation_ms` | AU → closed group | Known object/group duration. **0.5s/1s on MoQ CMAF is group duration (NextGroupStart), not ingest RTT.** LL-HLS parts are 200ms. WebRTC is n/a |
-| `latency_publish_ms` | closed group → ingest | **No instrument on any protocol today.** Always listed in `latency_unmeasured` |
-| `latency_network_ms` | one-way path | `net_rtt_ms ÷ 2`. SRT / RTMP / WebRTC only. MoQ unmeasured unless qlog RTT exists |
+| `latency_publish_ms` | fragment close → object ack | MoQ: interval mean of `moqx_moqObjectAckLatency_microseconds` when the count advanced. Blank otherwise. Not `upload_latency_ms`. Unmeasured on SRT, RTMP, and WebRTC |
+| `latency_network_ms` | RTT/2 estimate | `net_rtt_ms ÷ 2`. Half of RTT is a symmetric-path estimate, not measured one-way delay. MoQ RTT is publisher qlog `smoothed_rtt`, or the relay `moqx_quicRttSample` mean when qlog has not arrived. A TCP admin probe is never written into `net_rtt_ms` |
 | `latency_packager_ms` | ingest → delivery | Measured for MediaMTX LL-HLS via PROGRAM-DATE-TIME. 0 + unmeasured ≠ free remux |
 | `latency_player_buffer_ms` | delivery → glass | `playback_buffer_sec × 1000` — seconds queued **ahead** |
 | `latency_accounted_ms` | — | Sum of the components **this leg's e2e actually spans** |
@@ -131,14 +136,14 @@ capture ──encode──> muxed ──cmaf_group──> publish ──network�
 
 The model makes three separate statements and refuses to blur them together:
 
-1. **A stage with no instrument reads 0 *and* names itself in `latency_unmeasured`.** A bare 0 would mean "this stage is free"; the annotation makes it mean "we did not measure this". `latency_publish_ms` is unmeasured everywhere; `latency_packager_ms` is unmeasured on Zixi Fast HLS and MoQ; `latency_network_ms` is unmeasured on MoQ (no RTT source is wired for the openmoq publisher — `quic_rtt_ms` is 0 too). File-source MoQ must **not** subtract a 1000 ms GOP from a ~40 ms encode baseline — that wiped `latency_encode_ms` to 0 while leaving `encode` out of `latency_unmeasured` (audit FAIL). HLS playback collects Fast HLS segmentation (2000 ms) or MediaMTX LL-HLS parts (200 ms) instead of a silent 0.
+1. **A stage with no instrument reads 0 *and* names itself in `latency_unmeasured`.** A bare 0 would mean "this stage is free"; the annotation makes it mean "we did not measure this". `latency_publish_ms` is measured on MoQ only when the object-ack histogram gained observations this interval, and stays unmeasured on every other protocol. `latency_packager_ms` is unmeasured on Zixi Fast HLS and MoQ. `latency_network_ms` stays unmeasured on MoQ until the first qlog `smoothed_rtt` or relay QUIC RTT sample — a 0 is not a measured hop. File-source MoQ must **not** subtract a 1000 ms GOP from a ~40 ms encode baseline — that wiped `latency_encode_ms` to 0 while leaving `encode` out of `latency_unmeasured` (audit FAIL). HLS playback collects Fast HLS segmentation (2000 ms) or MediaMTX LL-HLS parts (200 ms) instead of a silent 0.
 2. **Under- and over-attribution are different facts and get different columns.** `latency_residual_ms` was previously clamped at zero, so a leg whose components summed to *more* than its measured e2e looked identical to one that reconciled exactly — Linode WebRTC over-counted by up to 1721 ms against a 35 ms e2e while reporting a residual of 0.0. Exactly one of `latency_residual_ms` and `latency_overcount_ms` can be non-zero.
 3. **Only components inside the measured span are summed.** WHEP's `e2e_latency_ms` is a *receiver-side* jitter-buffer estimate that begins at ingest, while `latency_encode_ms` is a *sender-side* offset. Summing them was the modelling error behind that 1721 ms. WebRTC legs therefore carry `latency_e2e_scope=ingest_to_glass`: the encode component is still reported in its own column, but it is excluded from `latency_accounted_ms`.
 
 **The residual is a feature, not an error term.** A large residual means the e2e estimate and the individual stages disagree, which is the signal to distrust a single-number comparison. Check `latency_unmeasured` first. Expect a non-trivial residual on:
 
 - **Zixi Fast HLS** — chunk packaging time has no instrument (no PDT in the playlist), so `packager` is listed as unmeasured and its cost lands here. Only HTTP-TS is a measured ~0.
-- **MoQ CMAF** — `latency_segmentation_ms` now holds the known group duration (NextGroupStart). Residual should no longer be a silent GOP. Publish and network remain unmeasured without a real instrument / qlog RTT.
+- **MoQ CMAF** — `latency_segmentation_ms` holds the known group duration (NextGroupStart). Publish is the object-ack interval when that histogram moved. Network is RTT/2 once qlog or the relay RTT histogram has a sample.
 - **Browser MoQ LOC** — reports 0 for the player-buffer component on purpose. Its "seconds behind live" figure points the *opposite direction* from a buffer and travels in its own `playback_behind_live_sec` column so it can never be summed into this chain.
 
 Formulas live in `src/latency_budget.py` and its browser mirror `web/frontend/src/latencyBudget.ts`; they are kept numerically identical and tested against each other.
@@ -410,7 +415,7 @@ export MEDIAMTX_PATH=benchmark
 | `srt_conns_packets_retrans` (+ received_retrans) | `pkt_retrans` / `net_retrans_pct` |
 | `srt_conns_packets_received_drop` / `send_drop` | `pkt_rcv_drop` / `pkt_snd_drop` |
 | `srt_conns_packets_send_loss` | `pkt_snd_loss` |
-| `paths_inbound_frames_in_error` | `ts_continuity_counter_errors` (best-effort; not TR101) |
+| `paths_inbound_frames_in_error` | `inbound_frames_in_error` (MediaMTX demux failures; not TR 101) |
 | RTMP/WHIP: path or session byte Δ | `net_recv_mbps` (no SRT RTT) |
 
 Publisher-side libsrt (when using `srt-live-transmit`) still wins when both are present; MediaMTX fills gaps and supplies true **receiver** ingest rate.
@@ -454,7 +459,7 @@ not available for MoQ; they are complementary, protocol-native views rather than
 | `playback_ttff_ms` | Time to first frame after player start |
 | `playback_stall_count` | Stalls after first frame (HTML waiting / frozen-playhead; all players) |
 | `playback_rebuffer_sec` | Cumulative seconds rebuffering — HTML `<video>` waiting→playing (+ frozen-playhead); same for MoQ/HLS/MPEG-TS/DASH/WHEP |
-| `playback_buffer_sec` | Seconds of media buffered **ahead** of the playhead (renamed from "Buffer duration" to "Buffer size" in the UI). Strictly "ahead" on every engine |
+| `playback_buffer_sec` | Seconds of media buffered **ahead** of the playhead. The UI label is "Buffer ahead". Strictly "ahead" on every engine |
 | `playback_behind_live_sec` | Seconds the glass is **behind** live. MoQ LOC only — its canvas has no HTML media buffer. Opposite direction from the row above, which is why it is a separate column |
 | `playback_video_time_sec` | Max `<video>.currentTime` |
 | `playback_error_count` | Normalized player errors |
@@ -511,16 +516,21 @@ Empty / zero is often honest, not a CSV bug. After `100826e`, MoQ `e2e_latency_m
 | `net_rtt_ms` | libsrt / MTX / Zixi | Zixi or TCP probe | `getStats` RTT | Path probe / qlog | Remote WHIP used to be 0 when MTX metrics were loopback-only. East/Linode now scrape the agent. RTMP without Zixi REST is TCP connect RTT, not media RTT. |
 | `net_loss_pct` / `net_retrans_pct` | libsrt / MTX | Usually empty | RTP loss / NACK | moqx QUIC Δ | RTMP has no ARQ loss series. MoQ send-loss is relay-observed (`quic_packets_lost`), not publisher `pkt_snd_loss`. |
 | `encode_lag_ms` | ffmpeg `out_time` | same | same | same | 0 if `-progress` never parsed `out_time_us`/`out_time_ms` (fixed). Browser WebCodecs jobs have no ffmpeg out_time. |
-| `vmaf_score_encoder` | tee capture | tee capture | **QP 0–100 stand-in only** | stdout tee → mp4 | ffmpeg cannot tee the WHIP muxer. Webcam live has no file reference. |
+| `vmaf_score_encoder` | tee capture | tee capture | skipped | stdout tee → mp4 | File-source WHIP cannot tee a capture, so encoder VMAF is not scored. A browser publisher may still post a QP stand-in; the UI treats `computed_on=webrtc_qp` as not libvmaf. |
 | `vmaf_score_ingest` | Zixi TS record | Zixi TS record | **none** | `openmoq-fmp4-record` | Central web (`34.9.217.178`) has no ingest-agent process; East/Linode do. Central Zixi recorder (`35.222.33.58:8090`) is on the dead host. WHIP has no post-ingest file. |
-| `ts_continuity_counter_errors` | Zixi TR101 | Zixi TR101 | n/a | n/a | Needs Zixi Analyze. MediaMTX SRT uses a weaker `paths_inbound_frames_in_error` stand-in. |
+| `ts_continuity_counter_errors` | Zixi TR101 | Zixi TR101 | n/a | n/a | Needs Zixi Analyze. MediaMTX frame errors are `inbound_frames_in_error`, not this column. |
 | `cmaf_*` media health | n/a | n/a | n/a | encoder/ingest fMP4 | LOC (webcam) is not CMAF; those columns stay empty on LOC legs. |
 | `moqx_subscribe_*` | n/a | n/a | n/a | job-window Δ | Lifetime counters used to look like the current job failed. Charts now use the job window; historical `track_not_exist` is not a live playback failure. |
+| `moqx_fetch_success`, `moqx_cwnd_blocked`, `moqx_datagrams_dropped_write`, `moqx_persistent_congestion`, `moqx_pto` | n/a | n/a | n/a | job-window Δ | Counters on moqx `961023b` and later. Blank on a relay that does not export them. |
+| `moqx_object_ack_ms` | n/a | n/a | n/a | interval mean | `moqx_moqObjectAckLatency_microseconds` mean of new observations, in ms. Feeds `latency_publish_ms`. Blank when the count did not advance. |
+| `moqx_quic_rtt_ms` | n/a | n/a | n/a | interval mean | Relay `moqx_quicRttSample_milliseconds`. Fills `net_rtt_ms` only when publisher qlog has no sample. |
+| `playback_encode_to_glass_ms` | n/a | n/a | n/a | Playa | Encode wallclock → presentation wallclock. Blank without a qualified CMAF anchor. |
+| `playback_capture_age_ms` | n/a | n/a | n/a | Playa LOC | Receiver wallclock minus the capture timestamp. Not glass delay. |
 
 **Stand-ins (same CSV name, different physics — do not treat as identical):**
 
-- WebRTC `vmaf_score` ≈ H.264 QP mapped to 0–100, not libvmaf.
-- MoQ CMAF `e2e_latency_ms` ≈ TTFF + playhead drift or `encode_lag + RTT/2 + buffer`, not CaptureTimestamp glass-to-glass.
+- File-source WebRTC does not produce a libvmaf score. A browser publisher may still post `computed_on=webrtc_qp`; that is a QP stand-in and the UI does not treat it as libvmaf.
+- MoQ CMAF `e2e_latency_ms` is Playa `encodeToPresentationMs` when that observation exists. Otherwise it is TTFF + playhead drift or `encode_lag + RTT/2 + buffer`, not CaptureTimestamp glass-to-glass. `playback_capture_age_ms` is never that number.
 - WebRTC `e2e_latency_ms` ≈ encode lag + RTT/2 + jitter buffer (no capture clock on RTP).
 - RTMP `net_rtt_ms` without Zixi REST ≈ TCP connect probe.
 - `encoder_send_rate_mbps` on direct-ffmpeg RTMP/SRT/MoQ ≈ a copy of `encoded_bitrate_kbps / 1000`, **not** an independent network measurement. Only `srt-live-transmit` supplies a measured libsrt send rate.

@@ -373,6 +373,9 @@ class UploadJob:
     ingest_agent_token: str = ""
     distorted_path: str = ""
     encoder_capture_path: str = ""
+    # File the operator picked, kept after a shared-encode UDP URL replaces
+    # media_path. Local ingest VMAF scores this against the recording.
+    source_media_path: str = ""
     # Live sources (webcam bridge UDP) have no file to score against. When
     # encoder VMAF is requested, the encode ffmpeg also stream-copies the
     # exact input it consumed to this path — reference and distorted then
@@ -656,6 +659,7 @@ class UploadSample:
     pkt_retrans: int = 0
     pkt_fec_extra: int = 0
     ts_continuity_counter_errors: int = 0
+    inbound_frames_in_error: int = 0
     vmaf_score: Optional[float] = None
     psnr_db: Optional[float] = None
     ssim: Optional[float] = None
@@ -676,6 +680,13 @@ class UploadSample:
     quic_rtt_ms: float = 0.0
     quic_cwnd_bytes: int = 0
     quic_packets_lost: int = 0
+    moqx_fetch_success: int = 0
+    moqx_cwnd_blocked: int = 0
+    moqx_datagrams_dropped_write: int = 0
+    moqx_persistent_congestion: int = 0
+    moqx_pto: int = 0
+    moqx_object_ack_ms: Optional[float] = None
+    moqx_quic_rtt_ms: Optional[float] = None
     upload_latency_ms: Optional[float] = None
     # Latency decomposition + frame accounting (src/latency_budget.py). Streamed
     # live so the operator can attribute a slow leg while it is still running,
@@ -762,7 +773,7 @@ def _apply_latency_budget(
     budget_kwargs = dict(
         pipeline_baseline_ms=pipeline_baseline_ms,
         encode_lag_ms=sample.encode_lag_ms,
-        publish_transit_ms=None,
+        publish_transit_ms=sample.moqx_object_ack_ms,
         net_rtt_ms=sample.net_rtt_ms if sample.net_rtt_ms > 0 else None,
         packager_transit_ms=packager_transit_ms,
         playback_buffer_sec=None,
@@ -1296,6 +1307,7 @@ class UploadService:
                     pkt_snd_loss=merged["pkt_snd_loss"],
                     pkt_retrans=merged["pkt_retrans"],
                     ts_continuity_counter_errors=merged["ts_continuity_counter_errors"],
+                    inbound_frames_in_error=merged["inbound_frames_in_error"],
                     encoder_send_rate_mbps=merged["net_send_mbps"],
                     transport_recv_rate_mbps=merged["net_recv_mbps"],
                     client_memory_percent=client_host.memory_percent,
@@ -1331,6 +1343,7 @@ class UploadService:
                     pkt_snd_loss=sample.pkt_snd_loss,
                     pkt_retrans=sample.pkt_retrans,
                     ts_continuity_counter_errors=sample.ts_continuity_counter_errors,
+                    inbound_frames_in_error=sample.inbound_frames_in_error,
                     encoder_send_rate_mbps=sample.encoder_send_rate_mbps,
                     transport_recv_rate_mbps=sample.transport_recv_rate_mbps,
                     encode_lag_ms=encode_lag_ms,
@@ -1605,9 +1618,8 @@ class UploadService:
             "pkt_snd_drop": pkt_snd_drop or mtx.pkt_snd_drop,
             "pkt_snd_loss": pkt_snd_loss or mtx.pkt_snd_loss,
             "pkt_retrans": pkt_retrans or mtx.pkt_retrans,
-            "ts_continuity_counter_errors": (
-                ts_continuity_counter_errors or mtx.ts_continuity_counter_errors
-            ),
+            "ts_continuity_counter_errors": ts_continuity_counter_errors,
+            "inbound_frames_in_error": int(getattr(mtx, "inbound_frames_in_error", 0) or 0),
         }
 
     @staticmethod
@@ -2518,6 +2530,7 @@ class UploadService:
                     pkt_retrans=merged["pkt_retrans"],
                     pkt_fec_extra=srt_stats.pkt_fec_extra,
                     ts_continuity_counter_errors=merged["ts_continuity_counter_errors"],
+                    inbound_frames_in_error=merged["inbound_frames_in_error"],
                     encoder_send_rate_mbps=merged["net_send_mbps"],
                     transport_recv_rate_mbps=merged["net_recv_mbps"],
                     client_memory_percent=client_host.memory_percent,
@@ -2555,6 +2568,7 @@ class UploadService:
                     pkt_retrans=sample.pkt_retrans,
                     pkt_fec_extra=sample.pkt_fec_extra,
                     ts_continuity_counter_errors=sample.ts_continuity_counter_errors,
+                    inbound_frames_in_error=sample.inbound_frames_in_error,
                     encoder_send_rate_mbps=sample.encoder_send_rate_mbps,
                     transport_recv_rate_mbps=sample.transport_recv_rate_mbps,
                     encode_lag_ms=encode_lag_ms,
@@ -3055,10 +3069,13 @@ class UploadService:
                 encoded_bitrate_kbps = status.bitrate_kbps or (send_mbps * 1000.0)
                 encode_lag_ms = encode_lag_tracker.sample(float(elapsed), status.out_time)
 
-                # Real QUIC smoothed RTT + jitter from picoquic qlog only.
-                # First seconds stay 0 until the *.client.qlog exists; charts
-                # map that 0 to null. Never copy the TCP admin probe here.
+                # Publisher qlog smoothed_rtt first. When that file has not
+                # appeared yet, the relay's QUIC RTT histogram is the same
+                # path. The TCP admin-port probe is never written here.
                 quic_rtt = quic_stats.rtt_ms if quic_stats and quic_stats.rtt_ms > 0 else 0.0
+                relay_rtt = moqx_poller.last_quic_rtt_ms if moqx_poller.enabled else None
+                if quic_rtt <= 0 and relay_rtt and relay_rtt > 0:
+                    quic_rtt = relay_rtt
                 quic_jitter = (
                     quic_stats.jitter_ms if quic_stats and quic_stats.jitter_ms > 0 else 0.0
                 )
@@ -3073,6 +3090,8 @@ class UploadService:
 
                 quic_packets_lost = quic_stats.packets_lost if quic_stats else 0
                 quic_cwnd = quic_stats.cwnd_bytes if quic_stats else 0
+                if quic_cwnd <= 0 and moqx_poller.enabled and moqx_poller.last_cwnd_bytes:
+                    quic_cwnd = moqx_poller.last_cwnd_bytes
                 net_loss_pct = 0.0
                 net_retrans_pct = 0.0
                 if moqx_deltas is not None:
@@ -3150,7 +3169,19 @@ class UploadService:
                     ),
                     moqx_publish_received=moqx_stats.publish_received if moqx_stats else 0,
                     moqx_publish_done=moqx_stats.publish_done if moqx_stats else 0,
-                    # picoquic qlog smoothed_rtt only. Never a TCP admin probe.
+                    moqx_fetch_success=moqx_deltas.fetch_success if moqx_deltas else 0,
+                    moqx_cwnd_blocked=moqx_deltas.cwnd_blocked if moqx_deltas else 0,
+                    moqx_datagrams_dropped_write=(
+                        moqx_deltas.datagrams_dropped_write if moqx_deltas else 0
+                    ),
+                    moqx_persistent_congestion=(
+                        moqx_deltas.persistent_congestion if moqx_deltas else 0
+                    ),
+                    moqx_pto=moqx_deltas.pto if moqx_deltas else 0,
+                    moqx_object_ack_ms=(
+                        moqx_poller.last_object_ack_ms if moqx_poller.enabled else None
+                    ),
+                    moqx_quic_rtt_ms=relay_rtt,
                     quic_rtt_ms=quic_rtt,
                     quic_cwnd_bytes=quic_cwnd,
                     quic_packets_lost=quic_packets_lost,
@@ -3208,6 +3239,13 @@ class UploadService:
                     moqx_publish_namespace_success=sample.moqx_publish_namespace_success,
                     moqx_publish_received=sample.moqx_publish_received,
                     moqx_publish_done=sample.moqx_publish_done,
+                    moqx_fetch_success=sample.moqx_fetch_success,
+                    moqx_cwnd_blocked=sample.moqx_cwnd_blocked,
+                    moqx_datagrams_dropped_write=sample.moqx_datagrams_dropped_write,
+                    moqx_persistent_congestion=sample.moqx_persistent_congestion,
+                    moqx_pto=sample.moqx_pto,
+                    moqx_object_ack_ms=sample.moqx_object_ack_ms,
+                    moqx_quic_rtt_ms=sample.moqx_quic_rtt_ms,
                     quic_rtt_ms=sample.quic_rtt_ms,
                     quic_cwnd_bytes=sample.quic_cwnd_bytes,
                     quic_packets_lost=sample.quic_packets_lost,

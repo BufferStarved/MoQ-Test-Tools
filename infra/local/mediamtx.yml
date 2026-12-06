@@ -1,0 +1,73 @@
+# Local MediaMTX for the "Local test" recipe.
+# Ports are published on 127.0.0.1 by infra/local/docker-compose.yml.
+# API/metrics listen on all interfaces inside the container so Docker's
+# port proxy (not 127.0.0.1 from MediaMTX's point of view) can scrape them.
+# The compose file binds those ports to 127.0.0.1 on the Mac.
+
+logLevel: info
+logDestinations: [stdout]
+
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+      - action: metrics
+
+api: yes
+apiAddress: :9997
+metrics: yes
+metricsAddress: :9998
+
+rtsp: no
+
+rtmp: yes
+rtmpAddress: :1935
+
+hls: yes
+hlsAddress: :8888
+hlsEncryption: no
+hlsAllowOrigin: "*"
+hlsAlwaysRemux: yes
+hlsVariant: lowLatency
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+hlsSegmentMaxSize: 50M
+hlsMuxerCloseAfter: 60s
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcEncryption: no
+webrtcAllowOrigin: "*"
+webrtcLocalUDPAddress: :8189
+webrtcAdditionalHosts: ["127.0.0.1"]
+webrtcIPsFromInterfaces: no
+
+srt: yes
+srtAddress: :8890
+
+pathDefaults:
+  source: publisher
+  record: yes
+  recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  # One file per publish so local ingest VMAF scores the whole clip.
+  recordSegmentDuration: 1h
+  recordDeleteAfter: 24h
+
+paths:
+  local-srt:
+    source: publisher
+  local-rtmp:
+    source: publisher
+  local-whip:
+    source: publisher
+  all_others:
+    source: publisher

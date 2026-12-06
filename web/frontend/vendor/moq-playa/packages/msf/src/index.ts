@@ -1,5 +1,5 @@
 /**
- * @moqt/msf — MOQT Streaming Format catalog parsing, track selection,
+ * @openmoq/msf — MOQT Streaming Format catalog parsing, track selection,
  * delta updates, and timeline parsing.
  *
  * Implements the JSON catalog format defined in draft-ietf-moq-msf-00.
@@ -34,12 +34,15 @@ export type {
     CmsfUrlRef,
     CmsfDrmSystem,
     CmsfContentProtection,
+    Msf02Delta,
+    Msf02DeltaOp,
+    Msf02DeltaOpKind,
     Msf01Delta,
     Msf01DeltaOp,
     Msf01DeltaOpKind,
 } from './types.js';
 
-export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE } from './types.js';
+export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE, LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS, SUPPORTED_PACKAGINGS } from './types.js';
 
 // ─── Catalog parsing ─────────────────────────────────────────────────
 
@@ -52,7 +55,7 @@ export type { Cf01ParseResult } from './catalog-cf01.js';
 // Auto-detect dispatcher
 export { parseCatalogAuto } from './catalog-detect.js';
 // MSF-01 op-array delta dialect (draft-ietf-moq-msf-01 §5.3)
-export { parseMsf01Delta, applyMsf01Delta } from './catalog-delta-msf01.js';
+export { parseMsf01Delta, applyMsf01Delta, parseMsf02Delta, applyMsf02Delta } from './catalog-delta-msf01.js';
 
 // ─── Catalog builder (publisher) ────────────────────────────────────
 
@@ -65,7 +68,13 @@ export { parseDeltaUpdate, applyCatalogUpdate } from './delta.js';
 
 // ─── Track selection ─────────────────────────────────────────────────
 
-export { groupByRender, groupByAlt, selectTrack, resolveDependencies } from './selection.js';
+export { groupByRender, groupByAlt, selectVideoAltGroup, selectTrack, resolveDependencies, resolveTrackDependencies, isTrackPackagingSupported } from './selection.js';
+export {
+    fieldsFromCatalogText, namespaceDisplay, contextFields, resolveTrackNamespace,
+    identityKey, trackIdentityKey, namespaceFieldsOf, sameNamespaceFields,
+    referenceIdentityKey, assertUtf8EncodableIdentity, assertUtf8EncodableIdentityText,
+} from './track-identity.js';
+export type { ResolvedTrackNamespace, CatalogNamespaceContext } from './track-identity.js';
 
 // ─── Timeline parsing ────────────────────────────────────────────────
 

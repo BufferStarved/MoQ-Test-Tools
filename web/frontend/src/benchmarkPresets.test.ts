@@ -18,7 +18,8 @@ import {
   recipeShowsSharedProtocolPicker,
   wizardStepVisible,
 } from "./benchmarkPresets.ts";
-import { RECIPE_HIDDEN_INGEST_IDS, cloudHostFromIngest } from "./ingestEndpoints.ts";
+import { RECIPE_HIDDEN_INGEST_IDS, cloudHostFromIngest, moqPinTlsCertForIngest, resolveEndpointUrl } from "./ingestEndpoints.ts";
+import { resolvePlaybackTarget } from "./playbackUrls.ts";
 import { RECIPE_CHROME_CAPS, type RecipeContext } from "./recipeSupport.ts";
 import { TEST_SCOPE_E2E, TEST_SCOPE_UPLOAD } from "./testScope.ts";
 import type { EndpointConfig, Preset } from "./types.ts";
@@ -475,6 +476,68 @@ describe("recipe wizard locks", () => {
       assert.equal(wizardStepVisible(id, "outputs"), false);
       assert.equal(wizardStepVisible(id, "source"), false);
       assert.ok(recipeLockedSummary(id));
+    }
+  });
+});
+
+describe("local test", () => {
+  const localPresets = [
+    {
+      id: "local_mediamtx_srt",
+      protocol: "srt",
+      url: "srt://127.0.0.1:8890?mode=caller&latency=200000&streamid=publish:local-srt",
+      web_available: true,
+    },
+    {
+      id: "local_mediamtx_rtmp",
+      protocol: "rtmp",
+      url: "rtmp://127.0.0.1:1935/local-rtmp",
+      web_available: true,
+    },
+    {
+      id: "local_mediamtx_whip",
+      protocol: "webrtc",
+      url: "http://127.0.0.1:8889/local-whip/whip",
+      web_available: true,
+    },
+    {
+      id: "local_moq_relay_d18",
+      protocol: "moq",
+      url: "https://127.0.0.1:14433/moq-relay?namespace=benchmark&draft=18",
+      web_available: true,
+    },
+  ] as Preset[];
+
+  it("publishes four protocols on this Mac and plays them here", () => {
+    const applied = applyBenchmarkPreset("local-test", chromeCtx("bbb"), nextId());
+    assert.equal(applied.source, "dummy");
+    assert.equal(applied.testScope, TEST_SCOPE_E2E);
+    assert.deepEqual(
+      applied.endpoints.map((endpoint) => endpoint.protocol),
+      ["srt", "rtmp", "webrtc", "moq"],
+    );
+    assert.equal(moqPinTlsCertForIngest("local_moq_relay_d18"), true);
+    assert.equal(moqPinTlsCertForIngest("gcp_moq_relay_d18"), false);
+    for (const endpoint of applied.endpoints) {
+      const url = resolveEndpointUrl(endpoint, localPresets);
+      assert.match(url, /127\.0\.0\.1/);
+      const target = resolvePlaybackTarget({
+        protocol: endpoint.protocol,
+        endpointUrl: url,
+        ingestEndpointId: endpoint.ingestEndpointId,
+        playbackMode: endpoint.playbackMode,
+      });
+      assert.notEqual(target.url, "");
+      if (endpoint.protocol === "moq") {
+        assert.equal(target.engine, "moq");
+        assert.match(target.url, /127\.0\.0\.1:14433/);
+      } else if (endpoint.protocol === "webrtc") {
+        assert.equal(target.engine, "whep");
+        assert.match(target.url, /127\.0\.0\.1:8889\/local-whip\/whep/);
+      } else {
+        assert.equal(target.engine, "hls");
+        assert.match(target.url, /127\.0\.0\.1:8888\//);
+      }
     }
   });
 });

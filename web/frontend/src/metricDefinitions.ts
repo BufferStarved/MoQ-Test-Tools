@@ -22,8 +22,9 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
     description: "Frames per second observed in the ffmpeg output while the stream was being published.",
   },
   fps_stability: {
-    label: "Frame rate stability",
-    description: "Coefficient of variation of frame rate over the run. Lower values mean a steadier, less jittery encode.",
+    label: "Frame-rate variation",
+    description:
+      "Coefficient of variation of frame rate over the run. A larger number is a less steady encode.",
   },
   speed: {
     label: "Encode speed",
@@ -90,12 +91,12 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
   latency_publish_ms: {
     label: "Latency · publish",
     description:
-      "Closed group → ingest, per sample — unmeasured on every protocol today (not upload_latency_ms, which is a one-shot startup figure).",
+      "Fragment close → object ack at the relay, per sample. Measured on MoQ from moqx_moqObjectAckLatency when new acks arrived this interval. Unmeasured on every other protocol. Not upload_latency_ms, which is a one-shot startup figure.",
   },
   latency_network_ms: {
-    label: "Latency · network",
+    label: "Latency · network (RTT/2)",
     description:
-      "One-way path estimate (net_rtt_ms ÷ 2); MoQ is unmeasured unless picoquic qlog RTT exists — do not invent 0.",
+      "Half of measured RTT, a symmetric-path estimate of one-way delay. The RTT itself is net_rtt_ms (publisher qlog, or the relay QUIC RTT histogram when qlog has not arrived). A TCP admin-port probe is never used. Unmeasured until the first RTT sample.",
   },
   latency_packager_ms: {
     label: "Latency · packager",
@@ -125,7 +126,7 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
   latency_unmeasured: {
     label: "Latency · unmeasured stages",
     description:
-      "Comma-separated hops with no instrument (publish everywhere; network on MoQ without qlog; packager on Zixi/MoQ; segmentation when GOP/part duration is unknown). 0.0 on a named hop is unknown, not free.",
+      "Comma-separated hops with no instrument (publish except MoQ object-ack; network until an RTT sample; packager on Zixi/MoQ; segmentation when GOP/part duration is unknown). 0.0 on a named hop is unknown, not free.",
   },
   latency_not_applicable: {
     label: "Latency · not-applicable stages",
@@ -277,9 +278,9 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
       "Estimated glass delay immediately before the operator clicked Go Live. Auto-chase is the default; this records what the glass looked like when someone asked to drain to the live edge.",
   },
   e2e_latency_ms: {
-    label: "Glass delay (estimated)",
+    label: "Glass delay",
     description:
-      "Painted-frame capture→glass (or the scope in latency_e2e_scope): MoQ CMAF is encode-timeline glass, never playa latencyMs; WebRTC WHEP is ingest-to-glass. Distinct from TTFF and from CMAF group duration.",
+      "When Playa reports a qualified encode-to-presentation observation, this is that wallclock (playback_encode_to_glass_ms). Otherwise it is the existing estimator: MoQ CMAF encode-timeline glass, never playa latencyMs or captureTimestampAgeMs; WebRTC WHEP is ingest-to-glass. Distinct from TTFF and from CMAF group duration.",
   },
   playback_fps: {
     label: "Playback FPS",
@@ -315,7 +316,12 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
   ts_continuity_counter_errors: {
     label: "TS continuity errors",
     description:
-      "Media Health (MPEG-TS): continuity-counter errors from Zixi TR 101 290 analysis. Not a transport metric. MoQ uses CMAF sequence/decode-time gaps instead.",
+      "Media Health (MPEG-TS): continuity-counter errors from Zixi TR 101 290 analysis. Not a transport metric, and not MediaMTX frame errors (those are inbound_frames_in_error). MoQ uses CMAF sequence/decode-time gaps instead.",
+  },
+  inbound_frames_in_error: {
+    label: "Inbound frames in error",
+    description:
+      "MediaMTX paths_inbound_frames_in_error: frames the local or cloud MediaMTX path could not demux. This is not a TR 101 290 continuity-counter error.",
   },
   cmaf_seq_gap_count: {
     label: "CMAF sequence gaps",
@@ -354,7 +360,7 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
     description: "Measured receive bandwidth from libsrt when srt-live-transmit stats are enabled.",
   },
   vmaf_score: {
-    label: "VMAF",
+    label: "VMAF (whichever stage ran)",
     description:
       "Video Multimethod Assessment Fusion score against the source media, picking whichever stage (encoder capture or post-ingest recording) is available. Scores closer to 100 indicate higher perceived quality. The Encode/Publish and Ingest tabs chart the encoder- and ingest-side scores separately — see vmaf_score_encoder / vmaf_score_ingest.",
   },
@@ -369,22 +375,22 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
       "Structural similarity index from libvmaf (feature=name=float_ssim), picking whichever stage is available. Populated when VMAF runs with PSNR/SSIM features enabled.",
   },
   vmaf_score_encoder: {
-    label: "VMAF",
+    label: "Encode VMAF",
     description:
       "VMAF computed against the encoder's own output (pre-network capture). Isolates encode-time quality loss from anything the network/ingest path adds. Shown on the Encode/Publish tab.",
   },
   psnr_db_encoder: {
-    label: "PSNR",
+    label: "Encode PSNR",
     description: "PSNR (dB) against the encoder's own output, from libvmaf. Shown on the Encode/Publish tab.",
   },
   ssim_encoder: {
-    label: "SSIM",
+    label: "Encode SSIM",
     description: "SSIM against the encoder's own output, from libvmaf. Shown on the Encode/Publish tab.",
   },
   vmaf_score_ingest: {
     label: "VMAF (ingest)",
     description:
-      "VMAF computed against the recording captured at the ingest/relay side, after the network path. Differences from the encoder-side score point at network/transport quality loss. Shown on the Ingest tab.",
+      "VMAF of the bytes this leg published. A Zixi TS record or post-relay fMP4 is after the network. A shared encode scores the recording against that leg's encoder capture (the recording starts mid-source). Local MoQ has no second recorder, so computed_on=local_publish_capture is the publisher capture versus the source file — not post-network quality. Read computed_on before comparing legs.",
   },
   psnr_db_ingest: {
     label: "PSNR (ingest)",
@@ -454,6 +460,38 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
     label: "Relay publish sessions closed",
     description: "Publish sessions completed on the moqx relay (Prometheus counter).",
   },
+  moqx_fetch_success: {
+    label: "FETCH successes",
+    description:
+      "Joining FETCH successes on this relay since the job started (publisher and subscriber counters). Local draft-18 catalog bootstrap uses this path.",
+  },
+  moqx_cwnd_blocked: {
+    label: "QUIC cwnd blocked",
+    description:
+      "Times the relay's QUIC connection was congestion-window blocked since the job started. A rising count with a tiny cwnd is the local UDP-forwarder write-block.",
+  },
+  moqx_datagrams_dropped_write: {
+    label: "QUIC datagrams dropped on write",
+    description: "Datagrams the relay dropped because the socket write failed, since the job started.",
+  },
+  moqx_persistent_congestion: {
+    label: "QUIC persistent congestion",
+    description: "Persistent-congestion events on the relay's QUIC connection since the job started.",
+  },
+  moqx_pto: {
+    label: "QUIC PTO",
+    description: "Probe-timeout firings on the relay's QUIC connection since the job started.",
+  },
+  moqx_object_ack_ms: {
+    label: "Object ack",
+    description:
+      "Mean moqx object-ack latency this sample interval, in milliseconds. This is the publish hop (latency_publish_ms). Blank when no new acks arrived — a 0 would claim the hop was free.",
+  },
+  moqx_quic_rtt_ms: {
+    label: "Relay QUIC RTT",
+    description:
+      "Mean of the relay's QUIC RTT samples this interval, in milliseconds. Fills net_rtt_ms only when the publisher qlog has no smoothed RTT yet. Not a TCP admin probe.",
+  },
   quic_rtt_ms: {
     label: "QUIC RTT",
     description:
@@ -496,9 +534,19 @@ export const METRIC_DEFINITIONS: Record<string, MetricDefinition> = {
       "A single join event: milliseconds until the first rendered frame after the player goes live. It does not keep changing after first paint — not a continuous latency series.",
   },
   playback_buffer_sec: {
-    label: "Buffer size",
+    label: "Buffer ahead",
     description:
       "Seconds of media queued AHEAD of the playhead: HTMLMediaElement.buffered for HLS/MPEG-TS/DASH and MoQ CMAF-over-MSE, or the jitter buffer for WebRTC. The only quantity the latency budget's player-buffer stage consumes. Read it with the playhead: a large value while playback_video_time_sec advances is a deep safety buffer, but the same value while the playhead is frozen is delivered media the decoder never drained — a stall, not headroom. A MoQ LOC canvas has no HTML buffer and reports 0 here; its 'behind live' figure is a different quantity in playback_behind_live_sec.",
+  },
+  playback_capture_age_ms: {
+    label: "Capture timestamp age",
+    description:
+      "Playa captureTimestampAgeMs: receiver wallclock minus the LOC capture timestamp. May be negative. This is not synchronized glass delay and is never copied into e2e_latency_ms.",
+  },
+  playback_encode_to_glass_ms: {
+    label: "Encode to glass",
+    description:
+      "Playa videoPresentationObservation.encodeToPresentationMs: encode wallclock to presentation wallclock. Blank without a qualified CMAF encode anchor. When present, e2e_latency_ms uses this value.",
   },
   playback_behind_live_sec: {
     label: "Seconds behind live",

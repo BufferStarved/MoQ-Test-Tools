@@ -17,6 +17,16 @@ import type { ClientSetup, ServerSetup, Parameters, Setup, Subscribe, SubscribeO
 import type { NotifyNamespaceAction } from './types.js';
 import { AliasType, encodeAuthorizationToken, encodeAuthorizationToken18 } from '../control/auth-token.js';
 
+// Explicit empty source for metadata-only update scenarios; unknown owners refuse.
+function installEmptyUpdateSource(session: Session, requestId: bigint): void {
+  const owner = session.getIncomingSubscription(requestId) ?? session.getOutgoingPublish(requestId);
+  if (!owner) throw new Error('Fixture source unavailable');
+  session.setLargestLocationProvider(id => {
+    if (id !== requestId || (session.getIncomingSubscription(id) ?? session.getOutgoingPublish(id)) !== owner || owner.isTerminated) throw new Error('Fixture source unavailable');
+    return null;
+  });
+}
+
 describe('Session', () => {
   describe('client role', () => {
     let session: Session;
@@ -234,6 +244,18 @@ describe('Session', () => {
       const sub = session.getSubscription(requestId);
       expect(sub).toBeDefined();
       expect(sub?.state).toBe(SubscriptionState.PENDING);
+    });
+
+    it('rejects a non-binary SUBSCRIBE Forward State before allocating request state', () => {
+      const namespace = [new Uint8Array([0x6c])];
+      const name = new Uint8Array([0x76]);
+
+      expect(() => session.subscribe(namespace, name, { forward: 2 as never }))
+        .toThrow(/Forward State must be 0 or 1/);
+
+      const { requestId } = session.subscribe(namespace, name);
+      expect(requestId).toBe(0n);
+      expect(session.getSubscription(requestId)?.forwardState).toBe(ForwardState.ACTIVE);
     });
 
     it('handles SUBSCRIBE_OK', () => {
@@ -2226,6 +2248,39 @@ describe('Session', () => {
         expect(updateId % 2n).toBe(0n); // Client uses even IDs
       });
 
+      it.each([14, 16] as const)(
+        'draft-%i rejects a non-binary Forward update before allocation or mutation',
+        (draft) => {
+          const s = new Session(EndpointRole.CLIENT, draft);
+          s.initiateSetup({ maxRequestId: varint(100n) });
+          s.handleControlMessage({
+            type: 'SERVER_SETUP',
+            parameters: new Map([[varint(SetupParam.MAX_REQUEST_ID), [varint(100n)]]]),
+          });
+          const { requestId: subId } = s.subscribe(
+            [new Uint8Array([0x6c])],
+            new Uint8Array([0x76]),
+          );
+          s.handleControlMessage({
+            type: 'SUBSCRIBE_OK',
+            requestId: subId,
+            trackAlias: varint(1n),
+            parameters: new Map(),
+            trackExtensions: [],
+          } as SubscribeOk);
+
+          expect(() => s.requestUpdate(subId, { forward: 2 as never }))
+            .toThrow(/Forward State must be 0 or 1/);
+          expect(s.getSubscription(subId)?.forwardState).toBe(ForwardState.ACTIVE);
+
+          const valid = s.requestUpdate(subId, { forward: 0 });
+          expect(valid.requestId).toBe(2n);
+          expect(s.getSubscription(subId)?.forwardState).toBe(
+            draft === 14 ? ForwardState.PAUSED : ForwardState.ACTIVE,
+          );
+        },
+      );
+
       it('throws on unknown existing request ID', () => {
         expect(() => session.requestUpdate(varint(999n), { forward: 0 })).toThrow();
       });
@@ -2472,7 +2527,7 @@ describe('Session', () => {
         expect(ns?.discoveredNamespaces[0]).toEqual(suffix);
       });
 
-      it('terminates namespace SM on NAMESPACE_DONE', () => {
+      it('withdraws the suffix while keeping namespace discovery active', () => {
         const prefix = [new Uint8Array([0x6c])];
         const { requestId } = session.subscribeNamespace(prefix);
 
@@ -2494,7 +2549,13 @@ describe('Session', () => {
         });
 
         const ns = session.getNamespaceSubscription(requestId);
-        expect(ns?.state).toBe(NamespaceState.TERMINATED);
+        expect(ns?.state).toBe(NamespaceState.ACTIVE);
+        expect(ns?.discoveredNamespaces).toEqual([]);
+        for (const type of ['NAMESPACE', 'NAMESPACE_DONE'] as const) {
+          expect(session.handleNamespaceStreamMessage(requestId, { type, trackNamespaceSuffix: [] })).toEqual([]);
+        }
+        expect(ns?.state).toBe(NamespaceState.ACTIVE);
+        expect(ns?.discoveredNamespaces).toEqual([]);
       });
 
       it('terminates namespace SM on REQUEST_ERROR', () => {
@@ -2556,8 +2617,8 @@ describe('Session', () => {
         });
 
         const ns = session.getNamespaceSubscription(requestId);
-        expect(ns?.discoveredNamespaces.length).toBe(2);
-        expect(ns?.state).toBe(NamespaceState.TERMINATED);
+        expect(ns?.discoveredNamespaces).toEqual([[new Uint8Array([0x61, 0x75, 0x64, 0x69, 0x6f])]]);
+        expect(ns?.state).toBe(NamespaceState.ACTIVE);
       });
 
       // ─── Combined Namespace Validation (§2.4.1) ────────────────────────
@@ -2707,9 +2768,9 @@ describe('Session', () => {
           });
 
           expect(actions.length).toBe(0);
-          // SM transitions to TERMINATED (current behavior)
           const ns = session.getNamespaceSubscription(requestId);
-          expect(ns?.state).toBe(NamespaceState.TERMINATED);
+          expect(ns?.state).toBe(NamespaceState.ACTIVE);
+          expect(ns?.discoveredNamespaces).toEqual([]);
         });
 
         it('validates combined namespace on NAMESPACE_DONE too', () => {
@@ -2806,19 +2867,13 @@ describe('Session', () => {
         expect(close.error).toBe(SessionErrorCode.INVALID_REQUEST_ID);
       });
 
-      it('validates incoming request IDs are sequential', () => {
-        // First request OK: ID=0
-        session.handleControlMessage(incomingSubscribe(0n));
-
-        // Second request should be ID=2, not ID=4
-        const actions = session.handleControlMessage({
-          ...incomingSubscribe(4n),
-          requestId: varint(4n),
-        });
-
-        expect(actions.length).toBe(1);
-        const close = actions[0] as CloseConnectionAction;
-        expect(close.error).toBe(SessionErrorCode.INVALID_REQUEST_ID);
+      it('accepts reordered incoming request IDs but rejects reuse', () => {
+        for (const id of [0n, 4n, 2n]) {
+          expect(session.handleControlMessage(incomingSubscribe(id))).not.toContainEqual(
+            expect.objectContaining({ type: 'close_connection' }));
+        }
+        expect(session.handleControlMessage(incomingSubscribe(4n))).toContainEqual(
+          expect.objectContaining({ type: 'close_connection', error: SessionErrorCode.INVALID_REQUEST_ID }));
       });
 
       it('rejects request ID exceeding our MAX_REQUEST_ID', () => {
@@ -3164,6 +3219,7 @@ describe('Session', () => {
         // §9.11: "The receiver of a REQUEST_UPDATE MUST respond with exactly one REQUEST_OK"
         session.handleControlMessage(incomingSubscribe(0n));
         session.acceptSubscribe(varint(0n), varint(42n));
+        installEmptyUpdateSource(session, 0n);
 
         const actions = session.handleControlMessage({
           type: 'REQUEST_UPDATE',
@@ -3185,6 +3241,7 @@ describe('Session', () => {
       it('applies FORWARD=1 to resume and responds REQUEST_OK', () => {
         session.handleControlMessage(incomingSubscribe(0n));
         session.acceptSubscribe(varint(0n), varint(42n));
+        installEmptyUpdateSource(session, 0n);
 
         // Pause
         session.handleControlMessage({
@@ -3268,6 +3325,7 @@ describe('Session', () => {
         // in REQUEST_UPDATE, its value remains unchanged"
         session.handleControlMessage(incomingSubscribe(0n));
         session.acceptSubscribe(varint(0n), varint(42n));
+        installEmptyUpdateSource(session, 0n);
 
         // Pause with FORWARD=0
         session.handleControlMessage({
@@ -3411,6 +3469,7 @@ describe('Session', () => {
 
       it('pause round-trip updates forward state on both sides', () => {
         const subId = establishSubscription();
+        installEmptyUpdateSource(server, subId);
 
         // Client → Server: REQUEST_UPDATE (FORWARD=0)
         const { requestId: updateId, actions: updateActions } = client.requestUpdate(
@@ -5996,6 +6055,7 @@ describe('inbound PUBLISH lifecycle helpers (draft-18 §10.11, §10.9)', () => {
 
   it('a peer REQUEST_UPDATE applies to the original PUBLISH subscription, not the update id', () => {
     const { s, requestId } = established18Publish();
+    installEmptyUpdateSource(s, requestId);
     // Peer sends REQUEST_UPDATE (its own id 3) with FORWARD=0; existingRequestId
     // comes from the PUBLISH stream context (the original PUBLISH id 1).
     s.handleControlMessage(
@@ -6015,6 +6075,17 @@ describe('inbound PUBLISH lifecycle helpers (draft-18 §10.11, §10.9)', () => {
     // The matching REQUEST_OK applies the pending update to the incoming sub.
     s.handleControlMessage({ type: 'REQUEST_OK', requestId: updateId, parameters: new Map() } as RequestOk, { requestId: updateId });
     expect(s.getIncomingSubscription(requestId)?.forwardState).toBe(ForwardState.PAUSED);
+  });
+
+  it('rejects a non-binary incoming-subscription update before allocating request state', () => {
+    const { s, requestId } = established18Publish();
+
+    expect(() => s.updateIncomingSubscription(requestId, { forward: 2 as never }))
+      .toThrow(/Forward State must be 0 or 1/);
+
+    const valid = s.updateIncomingSubscription(requestId, { forward: 0 });
+    expect(valid.requestId).toBe(0n);
+    expect(s.getIncomingSubscription(requestId)?.forwardState).toBe(ForwardState.ACTIVE);
   });
 });
 
@@ -6041,7 +6112,7 @@ describe('acceptFetch options (draft-18 §10.13)', () => {
     expect(fetchOk.endLocation).toEqual({ group: big, object: big + 1n });
   });
 
-  it('acceptFetch defaults to endOfTrack 0 + {0,0} when no options are given', () => {
+  it('acceptFetch defaults to endOfTrack 0 and the known requested coverage', () => {
     const s = established18();
     s.handleControlMessage({
       type: 'FETCH', requestId: 1n,
@@ -6051,7 +6122,7 @@ describe('acceptFetch options (draft-18 §10.13)', () => {
     const actions = s.acceptFetch(1n);
     const fetchOk = (actions[0] as SendControlAction).message as { endOfTrack: number; endLocation: { group: bigint; object: bigint } };
     expect(fetchOk.endOfTrack).toBe(0);
-    expect(fetchOk.endLocation).toEqual({ group: 0n, object: 0n });
+    expect(fetchOk.endLocation).toEqual({ group: 9n, object: 0n });
   });
 });
 

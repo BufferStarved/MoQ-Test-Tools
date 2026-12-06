@@ -12,21 +12,36 @@
  * @module
  */
 
-import type { ControlMessage, ObjectDatagram, DataStreamHeader, QlogEvent, SubgroupHeader } from '@moqt/transport';
-import type { MoqtObject } from '@moqt/transport';
-import type { MoqtConnection } from '@moqt/webtransport';
+import type { ControlMessage, ObjectDatagram, DataStreamHeader, QlogEvent, SubgroupHeader } from '@openmoq/transport';
+import type { MoqtObject } from '@openmoq/transport';
+import type { DataStreamTerminal, GoawayNotice, MoqtConnection } from '@openmoq/webtransport';
 
 // ─── Types ───────────────────────────────────────────────────────────
 
 /** Callbacks from connection to player — the inversion-of-control boundary. */
 export interface ConnectionHandlers {
   onControlMessage: (msg: ControlMessage) => void;
+  /**
+   * An ACCEPTED GOAWAY with its scope resolved from the carrying stream. The
+   * raw message channel still sees the same accepted GOAWAY, but cannot
+   * distinguish a session-wide one from a per-request one, so migration
+   * decisions are driven from here instead.
+   */
+  onGoawayNotice: (notice: GoawayNotice, connection: MoqtConnection) => void;
   onClose: (error?: number, reason?: string) => void;
   onError: (error: Error) => void;
   onObject: (streamId: bigint, obj: MoqtObject) => void;
-  onStreamClosed: (streamId: bigint, error?: number) => void;
+  /**
+   * A data stream ended. `terminal` classifies HOW: only `'fin'` is evidence
+   * the peer finished it — `error` is undefined for our own cancellation and
+   * for a generic read failure too.
+   */
+  onStreamClosed: (streamId: bigint, error: number | undefined, terminal: DataStreamTerminal) => void;
   onDataStream: (streamId: bigint, header: DataStreamHeader) => void;
-  /** Graceful subgroup FIN — the adapter alone can distinguish it from a read failure. */
+  /**
+   * Graceful subgroup FIN, with the finally resolved header. `onStreamClosed`
+   * classifies its own terminal, but carries no header.
+   */
   onSubgroupFin?: (streamId: bigint, header: SubgroupHeader) => void;
   onNamespaceMessage: (requestId: bigint, msg: ControlMessage) => void;
   onDatagram: (datagram: ObjectDatagram) => void;
@@ -57,6 +72,10 @@ export function wireConnectionCallbacks(
     handlers.onControlMessage(msg);
   };
 
+  conn.onGoawayNotice = (notice: GoawayNotice, connection: MoqtConnection) => {
+    handlers.onGoawayNotice(notice, connection);
+  };
+
   conn.onClose = (error?: number, reason?: string) => {
     handlers.onClose(error, reason);
   };
@@ -69,8 +88,8 @@ export function wireConnectionCallbacks(
     handlers.onObject(streamId, obj);
   };
 
-  conn.onStreamClosed = (streamId: bigint, error?: number) => {
-    handlers.onStreamClosed(streamId, error);
+  conn.onStreamClosed = (streamId: bigint, error: number | undefined, terminal: DataStreamTerminal) => {
+    handlers.onStreamClosed(streamId, error, terminal);
   };
 
   conn.onDataStream = (streamId: bigint, header: DataStreamHeader) => {

@@ -98,7 +98,7 @@ export const NamespaceState = {
   PENDING: 'pending',
   /** REQUEST_OK received, receiving NAMESPACE messages. */
   ACTIVE: 'active',
-  /** Terminated (REQUEST_ERROR or NAMESPACE_DONE). */
+  /** Terminated (REQUEST_ERROR, stream closure or cancellation). */
   TERMINATED: 'terminated',
 } as const;
 
@@ -274,11 +274,11 @@ export interface NotifyNamespaceAction {
 }
 
 /**
- * Cancel a LOCAL outbound request at the I/O layer: reject its still-pending
+ * Cancel a subscriber-side request or outgoing FETCH at the I/O layer: reject its still-pending
  * subscribeTrack()/request promise, drop adapter routing for it, and (draft-18)
  * reset its own request stream (§3.3.2). Emitted when the Session terminates a
- * local request out of band — e.g. a PENDING SUBSCRIBE superseded by a peer
- * PUBLISH for the same track (§5.1). The Session has ALREADY torn down its own
+ * request out of band — e.g. a PENDING SUBSCRIBE superseded by a peer
+ * PUBLISH (§5.1), or corresponding exact-Track owners after malformedness. The Session has ALREADY torn down its own
  * state and (draft-14/16) emitted UNSUBSCRIBE; this action only drives the
  * adapter-side cleanup so no caller hangs and no stream leaks.
  */
@@ -286,6 +286,11 @@ export interface CancelRequestAction {
   readonly type: 'cancel_request';
   readonly requestId: bigint;
   readonly reason: string;
+  /** Locally detected malformed Track: revoke corresponding data ownership too. */
+  readonly malformedTrack?: boolean;
+  /** A request-local ordinary FETCH DATA bound fault, not malformed Track state. */
+  readonly fetchDataError?: boolean;
+  readonly fetchDataFinished?: boolean;
 }
 
 /**

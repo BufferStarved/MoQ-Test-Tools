@@ -22,9 +22,12 @@ def patch_summary_with_vmaf(summary_path: str, vmaf_score: float, extra: Optiona
     if not os.path.exists(summary_path):
         return
 
+    computed_on = "ingest_agent"
+    if extra and extra.get("computed_on"):
+        computed_on = str(extra["computed_on"])
     ingest_leg = {
         "status": "completed",
-        "computed_on": "ingest_agent",
+        "computed_on": computed_on,
         "vmaf_score": vmaf_score,
     }
     if extra:
@@ -46,7 +49,7 @@ def patch_summary_with_vmaf(summary_path: str, vmaf_score: float, extra: Optiona
 
     payload.setdefault("extra", {}).update({
         "vmaf_available": True,
-        "vmaf_computed_on": "ingest_agent",
+        "vmaf_computed_on": computed_on,
         "vmaf_pending_on_ingest": False,
         **(extra or {}),
     })

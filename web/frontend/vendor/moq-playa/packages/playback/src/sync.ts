@@ -13,17 +13,13 @@
  * The reference is set once to avoid audio glitching from re-anchor jumps.
  * In practice, gap recovery (skip_forward) and seek/pause naturally re-anchor.
  *
- * Live catch-up: measures end-to-end latency by comparing CaptureTimestamp
- * (publisher wall-clock) to subscriber wall-clock. When latency exceeds
- * targetLatency + threshold, activates catch-up (playback rate > 1.0).
- * Hysteresis prevents oscillation near the threshold boundary.
+ * Capture-age diagnostics compare timestamps against the receiver wall clock.
  *
  * @see draft-ietf-moq-loc-01 §2.3.1.1 (CaptureTimestamp)
- * @see draft-ietf-moq-msf-00 §5.1.16 (targetLatency)
  * @module
  */
 
-import type { ClockSource, CatchUpState } from './types.js';
+import type { ClockSource } from './types.js';
 
 // ─── Render timing ──────────────────────────────────────────────────
 
@@ -66,15 +62,6 @@ export interface SyncControllerConfig {
     readonly dropThresholdUs?: number;
     readonly clock: ClockSource;
 
-    // ── Catch-up (§5.1.16 targetLatency) ───────────────────────
-    /** Target end-to-end latency in ms. @see draft-ietf-moq-msf-00 §5.1.16 */
-    readonly targetLatencyMs?: number;
-    /** Max playback rate for catch-up (e.g., 1.1). Default: 1.0 (disabled). */
-    readonly maxCatchUpRate?: number;
-    /** Latency above target before catch-up activates (ms). Default: 500. */
-    readonly catchUpThresholdMs?: number;
-    /** Latency above target before catch-up deactivates (ms, hysteresis). Default: 50. */
-    readonly catchUpRecoveryMs?: number;
     /** Injectable wall-clock for testability. Default: Date.now() * 1000. */
     readonly wallClock?: WallClockSource;
 }
@@ -82,10 +69,9 @@ export interface SyncControllerConfig {
 // ─── SyncController ─────────────────────────────────────────────────
 
 /**
- * A/V sync controller with live catch-up.
+ * A/V sync controller with capture-age diagnostics.
  *
  * @see draft-ietf-moq-loc-01 §2.3.1.1
- * @see draft-ietf-moq-msf-00 §5.1.16
  */
 export class SyncController {
     private _driftThresholdUs: number;
@@ -94,6 +80,7 @@ export class SyncController {
 
     /** Local clock time when audio reference was set. */
     private localBaselineUs: number | undefined;
+    private referenceRevision = 0;
     /** CaptureTimestamp of the audio reference sample. */
     private captureBaselineUs: bigint | undefined;
 
@@ -113,28 +100,19 @@ export class SyncController {
      */
     private _videoJoinOffsetUs = 0;
 
-    // ── Catch-up state ─────────────────────────────────────────
+    // ── Capture-age diagnostics ─────────────────────────────────────────
     private readonly wallClock: WallClockSource;
-    private readonly targetLatencyMs: number | undefined;
-    private readonly maxCatchUpRate: number;
-    private readonly catchUpThresholdMs: number;
-    private readonly catchUpRecoveryMs: number;
-
-    private _catchUpActive = false;
-    private _currentRate = 1.0;
-    private _lastLatencyUs = 0;
+    private _captureTimestampAgeUs: number | null = null;
+    /** Latest age per timestamp source whose latest observation was measurable,
+     *  in measurement order (the last entry is the most recent). */
+    private readonly _captureTimestampAgeBySource = new Map<'audio' | 'video' | '', number>();
 
     constructor(config: SyncControllerConfig) {
         this._driftThresholdUs = config.driftThresholdUs;
         this.dropThresholdUs = config.dropThresholdUs ?? DEFAULT_DROP_THRESHOLD_US;
         this.clock = config.clock;
 
-        // Catch-up config
         this.wallClock = config.wallClock ?? DEFAULT_WALL_CLOCK;
-        this.targetLatencyMs = config.targetLatencyMs;
-        this.maxCatchUpRate = config.maxCatchUpRate ?? 1.0;
-        this.catchUpThresholdMs = config.catchUpThresholdMs ?? 500;
-        this.catchUpRecoveryMs = config.catchUpRecoveryMs ?? 50;
     }
 
     /** Whether a sync reference has been established. */
@@ -175,23 +153,22 @@ export class SyncController {
         return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
     }
 
-    /** Whether catch-up is currently active. */
-    get catchUpActive(): boolean {
-        return this._catchUpActive;
-    }
-
-    /** Current playback rate (1.0 when catch-up inactive). */
-    get currentRate(): number {
-        return this._currentRate;
-    }
-
     /**
-     * Last measured latency in microseconds.
-     * 0 before first measurement.
+     * Legacy numeric alias for captureTimestampAgeUs; 0 also means unavailable.
+     * This uncorrected clock difference is not verified presentation latency.
      * @see draft-ietf-moq-loc-01 §2.3.1.1
      */
     get latencyUs(): number {
-        return this._lastLatencyUs;
+        return this._captureTimestampAgeUs ?? 0;
+    }
+
+    /** Latest receiver-wall-clock minus capture timestamp, in microseconds.
+     * Null before a wall-clock observation, after reset, and while no source's
+     * latest observation is measurable (see observeCaptureTimestamp).
+     * May be zero or negative; no sender/receiver clock correction is implied.
+     */
+    get captureTimestampAgeUs(): number | null {
+        return this._captureTimestampAgeUs;
     }
 
     /**
@@ -202,7 +179,11 @@ export class SyncController {
      * @param captureTimestampUs CaptureTimestamp in microseconds
      */
     setAudioReference(captureTimestampUs: bigint): void {
-        this.localBaselineUs = this.clock.now();
+        const revision = ++this.referenceRevision;
+        const now = this.clock.now();
+        // An injected clock may reset or establish a newer reference.
+        if (revision !== this.referenceRevision) return;
+        this.localBaselineUs = now;
         this.captureBaselineUs = captureTimestampUs;
         this._currentDriftUs = 0;
     }
@@ -215,9 +196,28 @@ export class SyncController {
      */
     setVideoReference(captureTimestampUs: bigint): void {
         if (this.hasReference) return;
-        this.localBaselineUs = this.clock.now();
+        const revision = ++this.referenceRevision;
+        const now = this.clock.now();
+        // An injected clock may reset or establish a newer reference.
+        if (revision !== this.referenceRevision) return;
+        this.localBaselineUs = now;
         this.captureBaselineUs = captureTimestampUs;
         this._currentDriftUs = 0;
+    }
+
+    /** Move the shared reference later by positive finite microseconds, preserving drift.
+     * No-op without a reference or for other amounts. Retire old queued output before resuming. */
+    slipReference(byUs: number): void {
+        if (this.localBaselineUs === undefined || !Number.isFinite(byUs) || byUs <= 0) return;
+        this.localBaselineUs += byUs;
+    }
+
+    /** Move the shared reference earlier for audio and video, giving back playout latency.
+     * Positive finite microseconds only; otherwise, or without a reference, a no-op.
+     * Preserves drift; the caller must retire output scheduled on the old timeline. */
+    advanceReference(byUs: number): void {
+        if (this.localBaselineUs === undefined || !Number.isFinite(byUs) || byUs <= 0) return;
+        this.localBaselineUs -= byUs;
     }
 
     /** Current video join offset in microseconds. 0 = no offset active. */
@@ -242,9 +242,11 @@ export class SyncController {
     onVideoJoin(firstKeyframeCaptureUs: bigint, cushionUs: number = 16_000): void {
         if (this.localBaselineUs === undefined || this.captureBaselineUs === undefined) return;
 
+        const revision = this.referenceRevision;
         const naiveRenderTimeUs = this.localBaselineUs +
             Number(firstKeyframeCaptureUs - this.captureBaselineUs);
         const nowUs = this.clock.now();
+        if (revision !== this.referenceRevision) return;
         const gapUs = nowUs + cushionUs - naiveRenderTimeUs;
 
         if (gapUs > 0) {
@@ -258,6 +260,7 @@ export class SyncController {
      * @param captureTimestampUs CaptureTimestamp in microseconds
      */
     computeVideoRenderTime(captureTimestampUs: bigint): RenderTiming | null {
+        const revision = this.referenceRevision;
         const timing = this.computeRenderTime(captureTimestampUs);
         if (timing === null) return null;
 
@@ -265,6 +268,7 @@ export class SyncController {
             // Apply offset — shift render time forward
             const adjustedRenderTimeUs = timing.renderTimeUs + this._videoJoinOffsetUs;
             const nowUs = this.clock.now();
+            if (revision !== this.referenceRevision) return null;
 
             // Check if base render time (without offset) is now in the future
             // → video has caught up to live edge, snap offset to zero
@@ -288,9 +292,14 @@ export class SyncController {
      * Compute render timing for an audio sample.
      *
      * @param captureTimestampUs CaptureTimestamp in microseconds
+     * @param outputDelayUs Downstream delay used only for late admission.
+     * Returned render time and offset stay nominal; callers add the delay once.
      */
-    computeAudioRenderTime(captureTimestampUs: bigint): RenderTiming | null {
-        return this.computeRenderTime(captureTimestampUs);
+    computeAudioRenderTime(captureTimestampUs: bigint, outputDelayUs = 0): RenderTiming | null {
+        if (!Number.isFinite(outputDelayUs) || outputDelayUs < 0) {
+            throw new RangeError('Audio output delay must be finite and nonnegative');
+        }
+        return this.computeRenderTime(captureTimestampUs, outputDelayUs);
     }
 
     /**
@@ -328,102 +337,80 @@ export class SyncController {
         this._currentDriftUs = actualLocalUs - expectedRenderUs;
     }
 
-    // ─── Live Catch-Up ──────────────────────────────────────────────
+    // ─── Capture-age diagnostics ──────────────────────────────────────────────
 
     /**
-     * Measure end-to-end latency from CaptureTimestamp.
+     * Measure uncorrected receiver-wall-clock minus capture timestamp.
      *
-     * Compares publisher wall-clock (CaptureTimestamp) to subscriber
-     * wall-clock (Date.now()). Both in Unix epoch microseconds.
+     * Compares the publisher's wall-clock timestamp to the subscriber's
+     * wall clock, both in Unix epoch microseconds. A media-time timestamp
+     * (LOC-04 with Timescale) has no wall-clock meaning, so latency is
+     * unmeasurable and this returns null.
      *
-     * @param captureTimestampUs CaptureTimestamp in microseconds (Unix epoch)
-     * @returns Latency in microseconds, or null if timestamp is missing/zero
+     * @param captureTimestampUs Timestamp in microseconds
+     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
+     * @returns Signed clock difference in microseconds, or null if unmeasurable.
+     * This does not measure presentation or establish clock synchronization.
      * @see draft-ietf-moq-loc-01 §2.3.1.1
+     * @see draft-ietf-moq-loc-04 §2.3.1.2
      */
-    measureLatency(captureTimestampUs: bigint): number | null {
-        if (captureTimestampUs === 0n) return null;
-        return this.wallClock.now() - Number(captureTimestampUs);
+    measureLatency(captureTimestampUs: bigint, isWallClock?: boolean): number | null {
+        if (captureTimestampUs === 0n || isWallClock === false) return null;
+        const ageUs = this.wallClock.now() - Number(captureTimestampUs);
+        return Number.isFinite(ageUs) ? ageUs : null;
     }
 
     /**
-     * Evaluate catch-up state based on current latency.
-     *
-     * Hysteresis: activates when latency > target + threshold,
-     * deactivates when latency <= target + recovery.
-     *
-     * Rate is proportional to overshoot, quantized to 0.05x increments.
+     * Record the capture-age diagnostic for a timestamp source.
      *
      * @param captureTimestampUs CaptureTimestamp in microseconds (Unix epoch)
-     * @returns CatchUpState if evaluated, null if catch-up is disabled or no timestamp
-     * @see draft-ietf-moq-msf-00 §5.1.16 (targetLatency)
+     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
+     * @param source Media role, or the empty source for legacy two-argument callers.
+     *   An unmeasurable timestamp invalidates only its own source's age, so a
+     *   media-time track cannot null out a wall-clock track's measurement.
      */
-    evaluateCatchUp(captureTimestampUs: bigint): CatchUpState | null {
-        // Measure latency
-        const latencyUs = this.measureLatency(captureTimestampUs);
-        if (latencyUs === null) return null;
-
-        this._lastLatencyUs = latencyUs;
-
-        // Catch-up disabled?
-        if (this.targetLatencyMs === undefined || this.maxCatchUpRate <= 1.0) return null;
-
-        const latencyMs = latencyUs / 1000;
-        const targetMs = this.targetLatencyMs;
-
-        // Hysteresis: activate/deactivate
-        if (!this._catchUpActive && latencyMs > targetMs + this.catchUpThresholdMs) {
-            this._catchUpActive = true;
-        } else if (this._catchUpActive && latencyMs <= targetMs + this.catchUpRecoveryMs) {
-            this._catchUpActive = false;
-            this._currentRate = 1.0;
-            return { active: false, currentRate: 1.0, latencyMs, targetMs };
+    observeCaptureTimestamp(captureTimestampUs: bigint, isWallClock?: boolean, source: 'audio' | 'video' | '' = ''): void {
+        if (source !== '' && source !== 'audio' && source !== 'video') {
+            throw new TypeError('Capture timestamp source must be audio, video, or the legacy empty source');
         }
-
-        if (this._catchUpActive) {
-            // Proportional rate: scale linearly with overshoot
-            const overshoot = latencyMs - targetMs;
-            const ratio = Math.min(Math.max(overshoot / this.catchUpThresholdMs, 0), 1);
-            const rawRate = 1.0 + (this.maxCatchUpRate - 1.0) * ratio;
-            // Quantize to 0.05x increments
-            const quantized = Math.round(rawRate * 20) / 20;
-            // Clamp to [1.0, maxCatchUpRate]
-            this._currentRate = Math.min(Math.max(quantized, 1.0), this.maxCatchUpRate);
-        }
-
-        return {
-            active: this._catchUpActive,
-            currentRate: this._currentRate,
-            latencyMs,
-            targetMs,
-        };
+        const ageUs = this.measureLatency(captureTimestampUs, isWallClock);
+        const ages = this._captureTimestampAgeBySource;
+        ages.delete(source);
+        if (ageUs !== null) ages.set(source, ageUs);
+        let latest: number | null = null;
+        for (const age of ages.values()) latest = age;
+        this._captureTimestampAgeUs = latest;
     }
 
     /**
      * Reset the sync reference (e.g., after a skip-forward).
      */
     reset(): void {
+        this.referenceRevision++;
+        this._captureTimestampAgeUs = null;
+        this._captureTimestampAgeBySource.clear();
         this.localBaselineUs = undefined;
         this.captureBaselineUs = undefined;
         this._currentDriftUs = 0;
         this._videoJoinOffsetUs = 0;
-        this._catchUpActive = false;
-        this._currentRate = 1.0;
     }
 
     // ─── Internal ───────────────────────────────────────────────────
 
-    private computeRenderTime(captureTimestampUs: bigint): RenderTiming | null {
+    private computeRenderTime(captureTimestampUs: bigint, outputDelayUs = 0): RenderTiming | null {
         if (this.localBaselineUs === undefined || this.captureBaselineUs === undefined) {
             return null;
         }
 
+        const revision = this.referenceRevision;
         const now = this.clock.now();
+        if (revision !== this.referenceRevision) return null;
 
         const renderTimeUs = this.localBaselineUs +
             Number(captureTimestampUs - this.captureBaselineUs);
 
         const offsetUs = renderTimeUs - now;
-        const shouldDrop = offsetUs < -this.dropThresholdUs;
+        const shouldDrop = offsetUs + outputDelayUs < -this.dropThresholdUs;
 
         return { renderTimeUs, offsetUs, shouldDrop };
     }

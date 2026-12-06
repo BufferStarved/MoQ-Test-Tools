@@ -15,9 +15,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MoqtPlayer } from './player.js';
 import { PlayerState } from './state.js';
 import type { MoqtPlayerConfig } from './config.js';
-import type { MoqtConnection } from '@moqt/webtransport';
-import type { ControlMessage, DataStreamHeader, MoqtObject } from '@moqt/transport';
-import { varint } from '@moqt/transport';
+import type { MoqtConnection } from '@openmoq/webtransport';
+import type { ControlMessage, DataStreamHeader, MoqtObject } from '@openmoq/transport';
+import { varint } from '@openmoq/transport';
+import type { DataStreamTerminal } from '@openmoq/webtransport';
 
 const VIDEO_ALIAS = 50n;
 const AUDIO_ALIAS = 51n;
@@ -50,7 +51,14 @@ function createMockAdapter() {
     unsubscribe: vi.fn(async () => {}),
     fetch: vi.fn(async () => varint(nextRequestId++)),
     fetchCancel: vi.fn(async () => {}),
-    trackStatus: vi.fn(async () => varint(nextRequestId++)),
+    // Mirrors the real contract: the pre-send ownership hook fires between
+    // request-ID allocation and wire emission, so a caller can register before
+    // any response (or a request-stream GOAWAY) can be handled.
+    trackStatus: vi.fn(async (_ns: unknown, _n: unknown, opts?: { onRequestId?: (id: bigint) => void }) => {
+      const requestId = varint(nextRequestId++);
+      opts?.onRequestId?.(BigInt(requestId));
+      return requestId;
+    }),
     subscribeNamespace: vi.fn(async () => varint(nextRequestId++)),
     cancelNamespace: vi.fn(async () => {}),
     close: vi.fn(async () => {}),
@@ -58,9 +66,18 @@ function createMockAdapter() {
     _triggerObject: (streamId: bigint, obj: MoqtObject) => adapter.onObject?.(streamId, obj),
     _triggerDataStream: (streamId: bigint, header: DataStreamHeader) =>
       adapter.onDataStream?.(streamId, header),
-    _triggerStreamClosed: (streamId: bigint, error?: number) =>
-      adapter.onStreamClosed?.(streamId, error),
-    /** Graceful FIN — the adapter alone can distinguish this from a read failure. */
+    /**
+     * Ordinary calls default to the terminal their error code implies: no error
+     * means a peer FIN, a numeric error means a peer reset. Ambiguity tests pass
+     * the kind explicitly — the player accepts only 'fin' as completion evidence,
+     * so an unclassified call would silently stop being a clean FIN.
+     */
+    _triggerStreamClosed: (streamId: bigint, error?: number, terminal?: DataStreamTerminal) =>
+      adapter.onStreamClosed?.(streamId, error, terminal ?? (error === undefined ? 'fin' : 'reset')),
+    /**
+     * Graceful subgroup FIN. `onStreamClosed` now classifies its terminal too,
+     * but only this callback carries the finally resolved header.
+     */
     _triggerSubgroupFin: (streamId: bigint, header: any) =>
       adapter.onSubgroupFin?.(streamId, header.header ?? header),
   };
@@ -183,12 +200,26 @@ describe('subgroup lifecycle witness', () => {
     }]);
   });
 
-  it('does NOT claim FIN for a close with no error code', () => {
-    // `onStreamClosed(id, undefined)` covers a generic read failure as well as
-    // a clean FIN. Only the adapter's graceful-FIN hook proves the difference,
-    // and a false FIN would send the investigation the wrong way.
+  it('does NOT claim FIN from onStreamClosed alone, even when it says fin', () => {
+    // Only the graceful-FIN hook carries the RESOLVED header this record needs,
+    // so a FIN terminal on its own is still not enough to emit one.
     adapter._triggerDataStream(35n, subgroupHeader(VIDEO_ALIAS, 400n, true));
     adapter._triggerStreamClosed(35n);
+    expect(lifecycleLines()).toEqual([]);
+  });
+
+  it('does NOT report a local discard as a reset, even carrying a code', () => {
+    // Guards the player at its public callback boundary: the adapter now holds
+    // a code back on a local discard, but the player must not re-derive the
+    // cause from the code if one ever arrives anyway.
+    adapter._triggerDataStream(36n, subgroupHeader(VIDEO_ALIAS, 401n, true));
+    adapter._triggerStreamClosed(36n, 0x2a, 'local-discard');
+    expect(lifecycleLines()).toEqual([]);
+  });
+
+  it('does NOT report a generic read failure as a reset', () => {
+    adapter._triggerDataStream(37n, subgroupHeader(VIDEO_ALIAS, 402n, true));
+    adapter._triggerStreamClosed(37n, undefined, 'error');
     expect(lifecycleLines()).toEqual([]);
   });
 
@@ -456,11 +487,8 @@ describe('subgroup lifecycle witness — alias unbound at header time', () => {
 
 });
 
-describe('subgroup lifecycle witness — optimistic alias registrations', () => {
-  // A subscription is registered under its request ID before SUBSCRIBE_OK,
-  // because many relays echo the request ID as the track alias. The two are
-  // separate spaces, so that registration is a guess. Classifying from it can
-  // label an audio subgroup as video.
+describe('subgroup lifecycle witness - request IDs and aliases', () => {
+  // Request IDs and aliases are independent, even when their values coincide.
   let adapter: ReturnType<typeof createMockAdapter>;
 
   beforeEach(() => {
@@ -485,6 +513,22 @@ describe('subgroup lifecycle witness — optimistic alias registrations', () => 
     await new Promise((r) => setTimeout(r, 0));
     return player;
   }
+
+  it('reports a confirmed video alias equal to a pending audio request ID', async () => {
+    const player = await startAwaitingSubscribeOk();
+    try {
+      const videoReqId = await adapter.subscribe.mock.results[1]?.value;
+      const audioReqId = await adapter.subscribe.mock.results[2]?.value;
+      adapter._triggerMessage({
+        type: 'SUBSCRIBE_OK', requestId: videoReqId, trackAlias: audioReqId,
+        parameters: new Map(), trackExtensions: [],
+      } as unknown as ControlMessage);
+      const header = subgroupHeader(BigInt(audioReqId), 902n, true);
+      adapter._triggerDataStream(75n, header);
+      adapter._triggerSubgroupFin(75n, header);
+      expect(lifecycleLines().map(l => l.group_id)).toEqual(['902']);
+    } finally { await player.destroy(); }
+  });
 
   it('never classifies from an unconfirmed request-id-as-alias guess', async () => {
     const player = await startAwaitingSubscribeOk();
@@ -522,19 +566,8 @@ describe('subgroup lifecycle witness — optimistic alias registrations', () => 
   });
 });
 
-describe('KNOWN DEFECT — object routing trusts optimistic aliases', () => {
-  // Reported separately (handoff 0145). The witness now refuses to classify
-  // from an unconfirmed alias, but the ordinary object-routing path still
-  // routes as soon as SubscriptionManager has any entry, including the
-  // optimistic request-id registration. The same schedule can therefore feed
-  // an audio object into the video pipeline, bypassing pendingObjectsByAlias.
-  //
-  // Marked `fails` deliberately: it asserts the CORRECT behaviour, so it will
-  // start failing — and must then be un-marked — the moment the routing fix
-  // lands. The production change is broader than this slice (warm-start FETCH
-  // objects, alias remapping, owner-set settlement), so it is not folded in
-  // here.
-  it.fails('does not route an object from an unconfirmed alias', async () => {
+describe('object routing requires confirmed aliases', () => {
+  it('does not route an object from an unconfirmed alias', async () => {
     const adapter = createMockAdapter();
     logs = { error: [], warn: [], info: [], debug: [] };
     const player = new MoqtPlayer(createConfig(adapter));
@@ -560,7 +593,7 @@ describe('KNOWN DEFECT — object routing trusts optimistic aliases', () => {
         kind: 'data', trackAlias: varint(optimistic), groupId: varint(900),
         subgroupId: varint(0), objectId: varint(0), payload: new Uint8Array([1, 2, 3]),
       } as MoqtObject);
-      // Correct behaviour: park it. Actual behaviour: routed as video.
+      // Request IDs are not evidence of a track binding.
       const parked = (player as any).pendingObjectsByAlias.get(optimistic);
       expect(parked?.length ?? 0).toBeGreaterThan(0);
     } finally { await player.destroy(); }

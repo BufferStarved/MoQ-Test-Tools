@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { CatalogTrack } from '@moqt/msf';
+import type { CatalogTrack } from '@openmoq/msf';
 import {
   createTimelineState,
   processTimelineObject,
@@ -96,7 +96,7 @@ describe('timeline-manager', () => {
       ]));
 
       expect(second.entries).toHaveLength(4);
-      expect(second.entries[3].mediaPts).toBe(6006);
+      expect(second.entries[3]!.mediaPts).toBe(6006);
     });
   });
 

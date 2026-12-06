@@ -17,13 +17,17 @@
  * @module
  */
 
-import type { VideoRendererLike } from '@moqt/player';
-import type { ClockSource } from '@moqt/playback';
+import type { VideoRendererLike, VideoPresentation, VideoFrameObservation, VideoFrameObserver, VideoFrameReason, VideoProducedTiming } from '@openmoq/player';
+import type { ClockSource } from '@openmoq/playback';
+import { VideoFrameIntervals } from './video-frame-intervals.js';
+import { validateStallThresholdMs } from './mse-adapter.js';
 
 /** A queued frame awaiting presentation. */
 interface QueuedFrame {
   readonly frame: VideoFrame;
-  readonly renderTimeUs: number;
+  renderTimeUs: number;
+  token?: object;
+  outputTiming?: VideoProducedTiming;
 }
 
 /** Default stall threshold: 500ms without rendering a frame. */
@@ -46,13 +50,33 @@ const FALLBACK_INTERVAL_MS = 16;
  * 5. First frame and stall detection fire lifecycle callbacks
  */
 export class CanvasRenderer implements VideoRendererLike {
+  readonly supportsOutputTiming = true;
+  private readonly frameIntervals = new VideoFrameIntervals();
+  get freezeCount(): number { return this.frameIntervals.freezeCount; }
+  get totalFreezesDuration(): number { return this.frameIntervals.totalFreezesDuration; }
+  get pauseCount(): number { return this.frameIntervals.pauseCount; }
+  get totalPausesDuration(): number { return this.frameIntervals.totalPausesDuration; }
+  breakVideoContinuity(): void { this.frameIntervals.breakContinuity(); }
+  private _lateFramesDiscarded = 0;
+  /** Instance lifetime frames discarded over 500 ms late while a newer frame waits; survives flush. */
+  get lateFramesDiscarded(): number { return this._lateFramesDiscarded; }
   private readonly ctx: CanvasRenderingContext2D;
   private readonly queue: QueuedFrame[] = [];
   private readonly stallThresholdMs: number;
   private readonly clock: ClockSource;
+  private playbackRate = 1;
   private firstFrameRendered = false;
   private lastRenderTimeMs = 0;
-  private stallReported = false;
+  /**
+   * The in-flight stall episode, if any.
+   *
+   * `startedMs` is when rendering actually stopped, so a completion reports the
+   * whole outage rather than the detection latency. Survives a flush, because
+   * the player's own stall recovery resets the pipeline and flushes this
+   * renderer: dropping the episode there would make automatic recovery
+   * permanently unable to report a completed stall.
+   */
+  private stallEpisode: { startedMs: number; detected: boolean } | null = null;
   private renderDiagCount = 0;
   private lastActualRenderUs = 0;
   private renderDiagEnabled = typeof location !== 'undefined'
@@ -61,6 +85,16 @@ export class CanvasRenderer implements VideoRendererLike {
   private intervalId: ReturnType<typeof setInterval> | null = null;
   private running = false;
   private destroyed = false;
+  private lastVideoPresentation: VideoPresentation | null = null;
+  private drawDepth = 0;
+  private drawRevision = 0;
+  private queueRevision = 0;
+  private frameObservers: Set<VideoFrameObserver> | undefined;
+
+  /** Last successful canvas draw; retained on pause, cleared on destruction. */
+  get videoPresentation(): VideoPresentation | null {
+    return this.destroyed || this.drawDepth > 0 ? null : this.lastVideoPresentation;
+  }
 
   // ─── Callbacks ──────────────────────────────────────────────────
 
@@ -73,13 +107,59 @@ export class CanvasRenderer implements VideoRendererLike {
   onFrameRendered: ((captureTimestampUs: bigint, actualRenderUs: number, scheduledRenderUs?: number) => void) | null = null;
   onStall: ((durationMs: number) => void) | null = null;
 
+  /**
+   * A detected stall ended with a rendered frame. Carries the full outage.
+   */
+  onStallRecovered: ((durationMs: number) => void) | null = null;
+
   constructor(
     canvas: HTMLCanvasElement,
     options?: { stallThresholdMs?: number; clock?: ClockSource },
   ) {
+    // Validate before acquiring any browser state, so an invalid option
+    // cannot leave a half-constructed renderer holding a 2d context.
+    this.stallThresholdMs = options?.stallThresholdMs === undefined
+      ? DEFAULT_STALL_THRESHOLD_MS
+      : validateStallThresholdMs(options.stallThresholdMs);
     this.ctx = canvas.getContext('2d')!;
-    this.stallThresholdMs = options?.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
     this.clock = options?.clock ?? { now: () => performance.now() * 1000 };
+    globalThis.document?.addEventListener('visibilitychange', this.onVisibilityChange);
+  }
+
+  // Detaching suppresses events; queued tokens are forgotten at their terminal.
+  observeFrames(observer: VideoFrameObserver): () => void {
+    if (typeof observer !== 'function') throw new TypeError('Expected a frame observer');
+    const listeners = this.frameObservers ??= new Set();
+    const member: VideoFrameObserver = event => observer(event);
+    listeners.add(member);
+    return () => {
+      listeners.delete(member);
+      if (this.frameObservers === listeners && listeners.size === 0) this.frameObservers = undefined;
+    };
+  }
+
+  private observeFrame(entry: QueuedFrame, state: VideoFrameObservation['state'], reason: VideoFrameReason | null): void {
+    const token = entry.token;
+    if (token === undefined) return;
+    const outputTiming = entry.outputTiming;
+    // Forget terminal ownership before any reentrant callback can flush/destroy.
+    if (state !== 'scheduled') { delete entry.token; delete entry.outputTiming; }
+    const listeners = this.frameObservers;
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      if (this.frameObservers !== listeners || !listeners.has(listener)) continue;
+      if (state === 'scheduled' && entry.token !== token) break;
+      try { const pending = listener({ token, state, reason, ...(outputTiming ? { outputTiming } : {}) }); if (pending) void Promise.resolve(pending).catch(() => {}); }
+      catch { /* Optional outcomes cannot change presentation. */ }
+    }
+  }
+
+  /** Retime owned queued frames and future submissions together. */
+  setPlaybackRate(rate: number): void {
+    if (!Number.isFinite(rate) || rate <= 0) throw new RangeError('Invalid playback rate');
+    const now = this.clock.now(), ratio = this.playbackRate / rate;
+    for (const entry of this.queue) entry.renderTimeUs = now + (entry.renderTimeUs - now) * ratio;
+    this.playbackRate = rate;
   }
 
   /**
@@ -88,12 +168,18 @@ export class CanvasRenderer implements VideoRendererLike {
    * Frames are held until renderTick() presents them at the right time.
    * The frame WILL be closed by this renderer — callers must NOT close it.
    */
-  enqueue(frame: unknown, renderTimeUs: number): void {
+  enqueue(frame: unknown, renderTimeUs: number, token?: object, outputTiming?: VideoProducedTiming): void {
+    if (this.playbackRate !== 1) { const now = this.clock.now(); renderTimeUs = now + (renderTimeUs - now) / this.playbackRate; }
+    const observed = this.frameObservers?.size ? token : undefined;
+    const entry: QueuedFrame = { frame: frame as VideoFrame, renderTimeUs,
+      ...(observed === undefined ? {} : { token: observed, ...(outputTiming ? { outputTiming } : {}) }) };
     if (this.destroyed) {
       (frame as VideoFrame).close();
+      this.observeFrame(entry, 'discarded', 'destroyed');
       return;
     }
-    this.queue.push({ frame: frame as VideoFrame, renderTimeUs });
+    this.queue.push(entry);
+    this.observeFrame(entry, 'scheduled', null);
   }
 
   /**
@@ -108,6 +194,7 @@ export class CanvasRenderer implements VideoRendererLike {
    */
   renderTick(nowUs: number): void {
     if (this.destroyed) return;
+    const queueRevision = this.queueRevision;
 
     let rendered = false;
 
@@ -122,7 +209,10 @@ export class CanvasRenderer implements VideoRendererLike {
       if (entry.renderTimeUs < nowUs - LATE_THRESHOLD_US && this.queue.length > 1) {
         // Late frame with newer frames behind it — drop (MUST close GPU memory)
         this.queue.shift();
+        this._lateFramesDiscarded++;
         entry.frame.close();
+        this.observeFrame(entry, 'discarded', 'late frame');
+        if (this.destroyed || this.queueRevision !== queueRevision) return;
         continue;
       }
 
@@ -130,26 +220,51 @@ export class CanvasRenderer implements VideoRendererLike {
         // On time — render
         this.queue.shift();
 
-        // Capture timestamp BEFORE close — VideoFrame.timestamp is the
-        // CaptureTimestamp set during toVideoChunkInit() (LOC §2.3.1.1).
-        // Used for drift detection in the feedback path.
-        const captureTimestampUs = BigInt(entry.frame.timestamp);
+        // Capture the decoded timestamp before releasing the frame.
+        const frameTimestampUs = entry.frame.timestamp;
+        const captureTimestampUs = BigInt(frameTimestampUs);
+        const revision = ++this.drawRevision;
+        let witnessed = false;
 
-        this.ctx.drawImage(entry.frame, 0, 0, this.ctx.canvas.width, this.ctx.canvas.height);
-
-        // frame.close() is NON-NEGOTIABLE — GPU memory outside GC
-        entry.frame.close();
-
-        rendered = true;
-        this.stallReported = false;
-
-        // First frame lifecycle
-        if (!this.firstFrameRendered) {
-          this.firstFrameRendered = true;
-          this.onFirstFrame?.();
+        try {
+          this.drawDepth++;
+          try {
+            this.ctx.drawImage(entry.frame, 0, 0, this.ctx.canvas.width, this.ctx.canvas.height);
+          } finally {
+            this.drawDepth--;
+            // A wrapper may reenter before or after its native draw. Neither
+            // invocation nor return order proves the final image in that case.
+            if (revision !== this.drawRevision) this.lastVideoPresentation = null;
+          }
+          witnessed = this.recordVideoPresentation(frameTimestampUs, revision);
+        } catch (error) {
+          // Publish the failure before propagating it; finally still owns frame.close().
+          this.observeFrame(entry, 'discarded', 'draw failed');
+          throw error;
+        } finally {
+          // Release even when drawing fails; only successful draws update evidence.
+          entry.frame.close();
         }
 
-        this.onFrameRendered?.(captureTimestampUs, nowUs, entry.renderTimeUs);
+        if (!rendered && !globalThis.document?.hidden) this.frameIntervals.observe(performance.now());
+        this.observeFrame(entry, witnessed ? 'presented' : 'unavailable', witnessed ? null : 'completion unproven');
+        if (this.destroyed || this.queueRevision !== queueRevision) return;
+        rendered = true;
+        // A genuinely rendered frame is the only thing that completes an
+        // episode. Capture it here but publish only after every piece of frame
+        // state below is committed: emit() propagates listener exceptions, and
+        // a throwing listener must not leave this frame half-recorded or stop
+        // the next one being scheduled.
+        let recoveredMs: number | null = null;
+        if (this.stallEpisode !== null) {
+          const episode = this.stallEpisode;
+          this.stallEpisode = null;
+          if (episode.detected) recoveredMs = performance.now() - episode.startedMs;
+        }
+
+        const first = !this.firstFrameRendered;
+        this.firstFrameRendered = true;
+
         // Render-timing diagnostic: logs every 30th frame's scheduling
         // jitter (scheduled vs actual render time, inter-frame delta).
         // Enable via ?debug=render in the URL.
@@ -167,20 +282,37 @@ export class CanvasRenderer implements VideoRendererLike {
         }
         this.lastActualRenderUs = nowUs;
         this.lastRenderTimeMs = performance.now();
+        // Complete accounting before first-frame publication. A listener may
+        // throw or retire this output, but cannot undo the completed draw.
+        let failed = false, failure: unknown;
+        try { this.onFrameRendered?.(captureTimestampUs, nowUs, entry.renderTimeUs); }
+        catch (error) { failed = true; failure = error; }
+        if (!this.destroyed && this.queueRevision === queueRevision && first) {
+          try { this.onFirstFrame?.(); }
+          catch (error) { if (!failed) { failed = true; failure = error; } }
+        }
+        if (!this.destroyed && this.queueRevision === queueRevision && recoveredMs !== null) {
+          try { this.onStallRecovered?.(recoveredMs); }
+          catch (error) { if (!failed) { failed = true; failure = error; } }
+        }
+        if (failed) throw failure;
       } else {
         // Future frame — stop processing
         break;
       }
     }
 
-    // Stall detection: fires once per stall event (reset when a frame renders).
-    // Suppressed when page is hidden — throttled ticks always exceed threshold.
-    if (!rendered && this.firstFrameRendered && !this.stallReported
+    // Stall detection: once per episode. Suppressed when the page is hidden —
+    // throttled ticks always exceed the threshold.
+    if (!rendered && this.firstFrameRendered
         && this.lastRenderTimeMs > 0 && !document.hidden) {
-      const stallMs = performance.now() - this.lastRenderTimeMs;
-      if (stallMs > this.stallThresholdMs) {
-        this.stallReported = true;
-        this.onStall?.(stallMs);
+      this.stallEpisode ??= { startedMs: this.lastRenderTimeMs, detected: false };
+      if (!this.stallEpisode.detected) {
+        const stallMs = performance.now() - this.stallEpisode.startedMs;
+        if (stallMs > this.stallThresholdMs) {
+          this.stallEpisode.detected = true;
+          this.onStall?.(stallMs);
+        }
       }
     }
   }
@@ -196,42 +328,84 @@ export class CanvasRenderer implements VideoRendererLike {
     this.running = true;
     this.scheduleLoop();
 
-    // Switch between rAF and setInterval when visibility changes
-    document.addEventListener('visibilitychange', this.onVisibilityChange);
+
   }
 
   /** Stop automatic rendering. */
   stop(): void {
     this.running = false;
     this.cancelLoop();
-    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+
   }
 
   /** Discard all queued frames. MUST close() all held frames. */
   flush(): void {
-    for (const entry of this.queue) {
-      entry.frame.close();
-    }
-    this.queue.length = 0;
-    // Reset stall tracking — after flush, stall detection is suppressed until
-    // the next frame renders. This prevents false stalls during pause.
+    this.queueRevision++;
+    const removed = this.queue.splice(0);
+    const reason = this.destroyed ? 'destroyed' : 'flushed';
+    // Suppress *new* detection until the next frame renders, so a pause does
+    // not read as a stall. An already-detected episode is deliberately kept:
+    // the player's stall recovery flushes this renderer, and discarding it here
+    // would mean an automatically-recovered stall could never be completed.
+    // Callers that genuinely supersede playback call cancelStallEpisode().
     this.lastRenderTimeMs = 0;
-    this.stallReported = false;
+    if (this.stallEpisode !== null && !this.stallEpisode.detected) {
+      this.stallEpisode = null;
+    }
+    for (const entry of removed) { entry.frame.close(); this.observeFrame(entry, 'discarded', reason); }
+  }
+
+  /**
+   * Abandon any in-flight stall episode without completing it.
+   *
+   * For pause, user seek, and destroy: playback is superseded rather than
+   * recovered, so no completion is published and nothing is contributed to
+   * aggregate stall time.
+   */
+  cancelStallEpisode(): void {
+    this.stallEpisode = null;
   }
 
   /** Release resources. MUST close() all held frames. */
   destroy(): void {
+    this.breakVideoContinuity();
+    globalThis.document?.removeEventListener('visibilitychange', this.onVisibilityChange);
+    this.lastVideoPresentation = null;
+    this.cancelStallEpisode();
     this.destroyed = true;
     this.stop();
     this.flush();
     this.onFirstFrame = null;
     this.onFrameRendered = null;
     this.onStall = null;
+    this.onStallRecovered = null;
   }
 
   // ─── Internal ──────────────────────────────────────────────────
 
+  private recordVideoPresentation(timestampUs: number, revision: number): boolean {
+    if (this.destroyed || this.drawDepth > 0 || revision !== this.drawRevision) return false;
+    this.lastVideoPresentation = null;
+    let renderedAtUs: number;
+    try {
+      renderedAtUs = this.clock.now();
+    } catch {
+      // Treat anything escaping this diagnostic query as unavailable evidence,
+      // including exceptions from hooks it calls. Preserve the playback path.
+      return false;
+    }
+    if (this.destroyed || this.drawDepth > 0 || revision !== this.drawRevision) return false;
+    if (!Number.isFinite(renderedAtUs)) return false;
+    this.lastVideoPresentation = Object.freeze({
+      frameTimestampUs: Number.isSafeInteger(timestampUs) ? BigInt(timestampUs) : null,
+      timestampDomain: 'unknown',
+      renderedAtUs,
+    });
+    return true;
+  }
+
   private readonly onVisibilityChange = (): void => {
+    this.breakVideoContinuity();
     if (!this.running) return;
     this.cancelLoop();
     this.scheduleLoop();
@@ -241,14 +415,27 @@ export class CanvasRenderer implements VideoRendererLike {
     if (document.hidden) {
       // Page is hidden — rAF won't fire. Use setInterval fallback.
       this.intervalId = setInterval(() => {
+        // No guard needed: setInterval re-fires regardless of a thrown
+        // callback, so a listener exception cannot end this loop. Catching it
+        // would only diverge from the rAF path, which propagates by contract.
         this.renderTick(this.clock.now());
       }, FALLBACK_INTERVAL_MS);
     } else {
       // Page is visible — use rAF for smooth rendering.
       const loop = (): void => {
         if (!this.running || this.destroyed) return;
-        this.renderTick(this.clock.now());
-        this.rafId = requestAnimationFrame(loop);
+        try {
+          this.renderTick(this.clock.now());
+        } finally {
+          // renderTick publishes to application listeners, and the emitter
+          // propagates their exceptions by design. Rescheduling in `finally`
+          // keeps one bad listener from silently ending playback — but only
+          // while still running, so stop()/destroy() from inside a listener
+          // still terminates the loop.
+          if (this.running && !this.destroyed) {
+            this.rafId = requestAnimationFrame(loop);
+          }
+        }
       };
       this.rafId = requestAnimationFrame(loop);
     }

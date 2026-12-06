@@ -214,6 +214,44 @@ class MoqxStatsPollerTests(unittest.TestCase):
         poller.poll()
         self.assertEqual(poller.job_window_deltas().subscribe_error_track_not_exist, 0)
 
+    def test_object_ack_interval_is_blank_until_new_observations(self):
+        first = (
+            "moqx_moqObjectAckLatency_microseconds_sum 483000\n"
+            "moqx_moqObjectAckLatency_microseconds_count 183\n"
+            "moqx_quicRttSample_milliseconds_sum 248\n"
+            "moqx_quicRttSample_milliseconds_count 453\n"
+            "moqx_quicCwndBlocked_total 214\n"
+            "moqx_pubFetchSuccess_total 3\n"
+            "moqx_subFetchSuccess_total 2\n"
+        )
+        second = (
+            "moqx_moqObjectAckLatency_microseconds_sum 503000\n"
+            "moqx_moqObjectAckLatency_microseconds_count 185\n"
+            "moqx_quicRttSample_milliseconds_sum 250\n"
+            "moqx_quicRttSample_milliseconds_count 455\n"
+            "moqx_quicCwndBlocked_total 216\n"
+            "moqx_pubFetchSuccess_total 4\n"
+            "moqx_subFetchSuccess_total 2\n"
+        )
+        poller = self._poller_with_responses([first, second, second])
+        poller.poll()
+        self.assertIsNone(poller.last_object_ack_ms)
+        self.assertIsNone(poller.last_quic_rtt_ms)
+        poller.poll()
+        self.assertAlmostEqual(poller.last_object_ack_ms, 10.0)
+        self.assertAlmostEqual(poller.last_quic_rtt_ms, 1.0)
+        self.assertEqual(poller.job_window_deltas().cwnd_blocked, 2)
+        self.assertEqual(poller.job_window_deltas().fetch_success, 1)
+        poller.poll()
+        self.assertIsNone(poller.last_object_ack_ms)
+
+        from latency_budget import build_latency_budget
+
+        budget = build_latency_budget(publish_transit_ms=poller.last_object_ack_ms)
+        self.assertIn("publish", budget.unmeasured_stages)
+        measured = build_latency_budget(publish_transit_ms=10.0)
+        self.assertNotIn("publish", measured.unmeasured_stages)
+
 
 if __name__ == "__main__":
     unittest.main()
