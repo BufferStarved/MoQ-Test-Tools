@@ -76,7 +76,7 @@ Live MoQ publishes are **unpaced** so the publisher does not artificially lag a 
 
 ## Metrics stages
 
-See [METRICS.md](./METRICS.md) for field-level detail. High-level stages:
+See [METRICS.md](./METRICS.md) (definitions, normalization, playback matrix, collector wiring). High-level stages:
 
 1. **Encode** — bitrate, FPS, speed, encode lag
 2. **Network transport (`net_*`)** — RTT, jitter, send/recv, loss/retrans

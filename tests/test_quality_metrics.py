@@ -31,7 +31,7 @@ class EncoderCaptureTests(unittest.TestCase):
 
     def test_build_tee_output_args_rtmp(self):
         args = build_tee_output_args("rtmp", "rtmp://host/live/key", "/tmp/capture.flv")
-        self.assertEqual(args[0:4], ["-map", "0", "-tag:v", "7"])
+        self.assertEqual(args[0:6], ["-map", "0", "-c:v", "copy", "-c:a", "copy"])
         self.assertNotIn("tee", args)
         self.assertTrue(all("vtag=" not in str(arg) for arg in args))
         self.assertEqual(args.count("-f"), 2)
@@ -39,8 +39,8 @@ class EncoderCaptureTests(unittest.TestCase):
         self.assertIn("no_duration_filesize", args)
         self.assertIn("rtmp://host/live/key", args)
         self.assertIn("/tmp/capture.flv", args)
-        self.assertEqual(args[args.index("-c:v") + 1], "copy")
-        self.assertEqual(args[args.index("-c:a") + 1], "copy")
+        self.assertEqual(args.count("-c:v"), 2)
+        self.assertEqual(args.count("-c:a"), 2)
 
 
 class QualityMetricsTests(unittest.TestCase):

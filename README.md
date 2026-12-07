@@ -28,7 +28,7 @@ Browser (React) → moq-web API (FastAPI + UploadService)
 Ingest agent (:8090) — host metrics, recordings, CMAF health, VMAF
 ```
 
-See [docs/METRICS.md](docs/METRICS.md) for the full metric reference.
+See [docs/METRICS.md](docs/METRICS.md) for metric definitions, normalization, collector wiring, and the playback-by-engine matrix.
 
 ## Prerequisites
 
