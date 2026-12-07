@@ -69,17 +69,21 @@ def build_tee_output_args(
     if protocol == "rtmp":
         # MPEG-TS hub copy remux leaves codec_tag=27. FLV needs stream tag 7.
         # Never put a muxer option named vtag on FLV (Lavf63 rejects it).
-        flv = ["-tag:v", "7", "-f", "flv", "-flvflags", "no_duration_filesize"]
-        second_codec = list(follow_codec or ["-c:v", "copy", "-c:a", "copy"])
+        # Each output needs explicit -c:v copy: global codec options do not
+        # reliably apply to the first -map after -progress (ffmpeg may pick
+        # h264->flv1 on out #0 and fail with vtag/tag errors / exit 234).
+        codec = list(follow_codec or ["-c:v", "copy", "-c:a", "copy"])
+        flv_mux = ["-tag:v", "7", "-f", "flv", "-flvflags", "no_duration_filesize"]
         return [
             "-map",
             "0",
-            *flv,
+            *codec,
+            *flv_mux,
             network_url,
             "-map",
             "0",
-            *second_codec,
-            *flv,
+            *codec,
+            *flv_mux,
             capture_path,
         ]
 
